@@ -1,0 +1,104 @@
+diff --git a/zig/src/families/deepseek_v41/draft/calib_measure.zig b/zig/src/families/deepseek_v41/draft/calib_measure.zig
+index a834fcd8..36cee7cc 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_measure.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_measure.zig
+@@ -230,7 +230,7 @@ pub const Plan = struct {
+         while (r <= rows) : (r += 1) try p.add(gpa, &.{.{ .slot = 0, .rows = r }}, .{ .sweep = r }, 1, m.deep);
+         var j: u32 = 0;
+         if (p.per_slot) {
+-            try p.add(gpa, &.{ .{ .slot = 0, .rows = 4 }, .{ .slot = 1, .rows = 4 } }, .{ .shared = j }, 1, light_reps);
++            try p.add(gpa, &.{ .{ .slot = 0, .rows = 4 }, .{ .slot = 1, .rows = 4 } }, .{ .shared = j }, 2, 5);
+             j += 1;
+         }
+         for (w) |b| {
+@@ -239,7 +239,7 @@ pub const Plan = struct {
+             j += 1;
+         }
+         try p.block(gpa, @min(m.recheck, rows), true);
+-        if (draft) try p.add(gpa, &.{}, .draft, 1, light_reps);
++        if (draft) try p.add(gpa, &.{}, .draft, 2, 5);
+         return p;
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 7af2451e..de6b676d 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -282,7 +282,7 @@ pub const Depth = struct {
+         for (ks) |k| baseline_rows += 1 + k;
+         const bucket: u64 = blk: {
+             // These are rowtab.BUCKETS. Never enlarge the existing graph or turn one forward into two.
+-            for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }) |r| {
++            for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 32, 48, 64 }) |r| {
+                 if (r >= baseline_rows and r <= d.forward_rows) break :blk r;
+             }
+             return;
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index a4ab9dea..5ffbcb00 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -8,7 +8,7 @@ const calls = @import("block_calls.zig");
+ pub const gc = cuda.graph_cache;
+ 
+ /// the graphed row counts (a window's rows are exact; this caps them)
+-pub const row_buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 };
++pub const row_buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 32, 48, 64 };
+ /// context buckets 0-15 are `size` tokens each; past them each ends `grow` x further
+ pub const linear = 16;
+ 
+diff --git a/zig/src/families/deepseek_v41/rowtab.zig b/zig/src/families/deepseek_v41/rowtab.zig
+index 57d77ec0..838a64b9 100644
+--- a/zig/src/families/deepseek_v41/rowtab.zig
++++ b/zig/src/families/deepseek_v41/rowtab.zig
+@@ -2,7 +2,7 @@
+ 
+ const std = @import("std");
+ 
+-pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 };
++pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 32, 48, 64 };
+ /// rows a slot's window holds at most (graphs.MAX_ROWS)
+ pub const seg_max = 16;
+ pub const Col = enum(u32) { ids, pos, rslot, wslot, prev, src };
+@@ -142,7 +142,9 @@ const testing = std.testing;
+ test "rowtab: buckets and the largest bucket a cap allows" {
+     try testing.expectEqual(@as(?u32, 1), bucketRows(1, 64));
+     try testing.expectEqual(@as(?u32, 8), bucketRows(8, 64));
+-    try testing.expectEqual(@as(?u32, 12), bucketRows(9, 64));
++    try testing.expectEqual(@as(?u32, 10), bucketRows(9, 64));
++    try testing.expectEqual(@as(?u32, 10), bucketRows(10, 64));
++    try testing.expectEqual(@as(?u32, 12), bucketRows(11, 64));
+     try testing.expectEqual(@as(?u32, 16), bucketRows(13, 64));
+     try testing.expectEqual(@as(?u32, 64), bucketRows(49, 64));
+     try testing.expectEqual(@as(?u32, null), bucketRows(65, 64));
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 9b0bb8b6..5c8111b9 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -199,8 +199,13 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v2-p0006\x00");
++        h.update("dsv41-calib-v3-p0013\x00");
+         h.update(dir);
++        h.update("\x00buckets=");
++        for (@import("rowtab.zig").buckets) |b| {
++            var tmp: [16]u8 = undefined;
++            h.update(std.fmt.bufPrint(&tmp, "{d},", .{b}) catch "");
++        }
+         h.update("\x00");
+         const keys = [_][:0]const u8{
+             "TF_DSV41_EXPERT_TOPP",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index f4ab5af6..c76c6f6d 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -96,7 +96,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREFILL_ADAPT_UP_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_IMAGES", .scope = .dsv41, .kind = .word, .trim = " ", .words = &.{ "0", "native" }, .forms = "native or 0" },
+     .{ .name = "TF_DSV41_LAYERS", .scope = .dsv41, .kind = .range, .forms = "lo-hi: two whole layer numbers from 0 to 4294967295 with lo <= hi" },
+-    .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48 or 64" },
++    .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 32, 48, 64 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 32, 48 or 64" },
+     .{ .name = "TF_DSV41_ROUND_PROF", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 logs DeepSeek-V4.1 Metal decode rounds' host and GPU milliseconds by rows)" },
+     .{ .name = "TF_DSV41_SMALL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 reads a DeepSeek-V4.1 Metal checkpoint's config at its own small shapes)" },
+     .{ .name = "TF_DSV41_ASSETS", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's Engram token map" },

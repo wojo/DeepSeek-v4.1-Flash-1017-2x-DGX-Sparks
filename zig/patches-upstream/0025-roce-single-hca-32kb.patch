@@ -1,0 +1,72 @@
+diff --git a/zig/src/fabric/tp/mailbox_ce.cuh b/zig/src/fabric/tp/mailbox_ce.cuh
+index 50100069..9de4af9e 100644
+--- a/zig/src/fabric/tp/mailbox_ce.cuh
++++ b/zig/src/fabric/tp/mailbox_ce.cuh
+@@ -424,13 +424,16 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce(RoceArgs a) {
+                         var ? roce_span(a, mine) : a.nbytes, index, stride);
+     }
+ 
+-    // 2. every HCA's flag for this slot; fast: poller k of HCA h is thread 32 k + h, started k x stagger ns late
++    // 2. every active HCA's flag for this slot (single HCA when peer padded <= 32 KiB, matching roce_guard.activeHcas)
++    constexpr uint64_t kRoceSingleHcaBytes = 32768u;
++    const uint64_t their_padded = var ? (theirs < 16u ? 16u : (theirs + 15u) & ~uint64_t(15u)) : padded;
++    const uint32_t wait_hca = (a.n_hca > 1u && their_padded <= kRoceSingleHcaBytes) ? 1u : a.n_hca;
+     const uint32_t pollers = (a.opts >> 8) & 0xffu;
+     const uint32_t stagger_ns = a.opts >> 16;
+     if (fast) {
+         const uint32_t lane = tid & 31u;
+         const uint32_t k = tid >> 5;
+-        if (lane < a.n_hca && k < (pollers == 0u ? 1u : pollers)) {
++        if (lane < wait_hca && k < (pollers == 0u ? 1u : pollers)) {
+             if (k > 0u && stagger_ns != 0u) {
+                 __nanosleep(k * stagger_ns);
+             }
+@@ -442,7 +445,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce(RoceArgs a) {
+             }
+         }
+     } else if (tid == 0) {
+-        for (uint32_t h = 0; h < a.n_hca; h++) {
++        for (uint32_t h = 0; h < wait_hca; h++) {
+             uint32_t seen = 0u, why = 0u, waited = 0u;
+             if (!wait_flag(a.flags + (slot * kRoceHcas + h) * kFlagStride, seq, a.ctrl + kRoceAbort, a.timeout_ns, &seen,
+                            &why, &waited)) {
+diff --git a/zig/src/fabric/tp/roce_guard.zig b/zig/src/fabric/tp/roce_guard.zig
+index 8f85247a..8de21855 100644
+--- a/zig/src/fabric/tp/roce_guard.zig
++++ b/zig/src/fabric/tp/roce_guard.zig
+@@ -9,6 +9,13 @@ pub const Error = error{ OutOfRegion, WriteTooLarge };
+ /// The largest RDMA write a post may make, whatever the slot (a 9.6 MB post faulted a DGX Spark's HCA); never raised.
+ pub const max_write: u32 = 1 << 20;
+ 
++/// Adaptive single-HCA threshold (matches mailbox_ce.cuh kRoceSingleHcaBytes): small decode gathers avoid 2-HCA overhead.
++pub const single_hca_bytes: u32 = 32768;
++
++pub fn activeHcas(n_hca: u32, padded: u32) u32 {
++    return if (n_hca > 1 and padded <= single_hca_bytes) 1 else n_hca;
++}
++
+ /// Both ranks' region layout (roce.zig's): byte offsets and the registered length every post must stay inside.
+ pub const Layout = struct { send: u64, recv: u64, flags: u64, slot: u64, len: u64 };
+ 
+diff --git a/zig/src/fabric/tp/roce_verbs.zig b/zig/src/fabric/tp/roce_verbs.zig
+index bded1ee9..231f61c5 100644
+--- a/zig/src/fabric/tp/roce_verbs.zig
++++ b/zig/src/fabric/tp/roce_verbs.zig
+@@ -377,13 +377,14 @@ pub const VerbsWire = struct {
+         }
+     }
+ 
+-    /// Slot `slot`'s first `padded` bytes to the peer, striped over the HCAs, each stripe's `seq` flag on the same QP.
++    /// Slot `slot`'s first `padded` bytes to the peer, striped over active HCAs (single HCA <= 32 KiB), each stripe's `seq` flag on the same QP.
+     pub fn post(w: *VerbsWire, slot: u32, seq: u32, padded: u32) !void {
++        const active_hca = guard.activeHcas(w.n_hca, padded);
+         var plan: [max_hcas]guard.Stripe = undefined;
+-        try guard.stripes(w.regionLayout(), w.n_hca, slot, padded, &plan);
++        try guard.stripes(w.regionLayout(), active_hca, slot, padded, &plan);
+         while (w.inflight() + padded > max_inflight) try w.reapWait();
+         var seq_copy = seq;
+-        for (w.hcas[0..w.n_hca], plan[0..w.n_hca], 0..) |*h, s, i| {
++        for (w.hcas[0..active_hca], plan[0..active_hca], 0..) |*h, s, i| {
+             while (h.outstanding >= ring_len) try w.reapHca(h);
+             var flag_sge: abi.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
+             var flag_wr: abi.SendWr = .{ .wr_id = seq, .sg_list = @ptrCast(&flag_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = abi.send_signaled | abi.send_inline, .remote_addr = w.peer_region + s.flag, .rkey = w.peer_rkey[i] };

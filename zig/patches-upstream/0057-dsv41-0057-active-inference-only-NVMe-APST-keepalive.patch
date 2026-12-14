@@ -1,0 +1,248 @@
+From 1c312856eeed2e1cc8d041222814d12f340e9306 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 05:49:55 +0200
+Subject: [PATCH 57/58] dsv41: 0057 active-inference-only NVMe APST keepalive
+ thread eliminating 9.6-37ms Engram stalls
+
+---
+ zig/src/families/deepseek_v41/engram_gate.zig |   3 +
+ zig/src/families/deepseek_v41/engram_host.zig |   2 +
+ zig/src/families/deepseek_v41/engram_io.zig   | 101 ++++++++++++++++++
+ .../deepseek_v41/engram_rows_linux.zig        |  23 +++-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 5 files changed, 129 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/deepseek_v41/engram_gate.zig b/zig/src/families/deepseek_v41/engram_gate.zig
+index 04723fde..23a933b4 100644
+--- a/zig/src/families/deepseek_v41/engram_gate.zig
++++ b/zig/src/families/deepseek_v41/engram_gate.zig
+@@ -258,6 +258,7 @@ pub const Gate = struct {
+ 
+     /// Arms a window over `items`: syncs the earlier rounds' stream, queues the round job, sets the control word.
+     pub fn arm(g: *Gate, items: []const Item, fill: u32) !void {
++        if (g.src.vtable.keepalive) |ka| ka(g.src.ptr, nowNs());
+         var t = if (g.stats.prof) nowNs() else 0;
+         if (g.armed) |prev| {
+             if (g.sync) |s| {
+@@ -439,6 +440,7 @@ pub const Gate = struct {
+                     g.src.vtable.issue(g.src.ptr, li, tail_buf[0..tn]) catch |e| if (!quiet) log.warn("engram: warm tail layer {d} failed ({t})", .{ L, e });
+                 }
+             }
++            if (g.src.vtable.keepalive) |ka| ka(g.src.ptr, nowNs());
+             return;
+         }
+         // Demand round: ONE combined urgent rows() call per Engram layer in forward order, then publish immediately.
+@@ -465,6 +467,7 @@ pub const Gate = struct {
+                 });
+             }
+         }
++        if (g.src.vtable.keepalive) |ka| ka(g.src.ptr, nowNs());
+     }
+ 
+     fn publish(g: *Gate, j: *const Job, k: usize) void {
+diff --git a/zig/src/families/deepseek_v41/engram_host.zig b/zig/src/families/deepseek_v41/engram_host.zig
+index a6b1cd13..29147adf 100644
+--- a/zig/src/families/deepseek_v41/engram_host.zig
++++ b/zig/src/families/deepseek_v41/engram_host.zig
+@@ -18,6 +18,8 @@ pub const Source = struct {
+         issue: *const fn (ptr: *anyopaque, li: usize, idx: []const i64) anyerror!void,
+         /// Layer index `li`'s rows `idx` as bf16 bits [idx.len, dim] (waits for any still in flight).
+         rows: *const fn (ptr: *anyopaque, li: usize, idx: []const i64, dim: usize, out: []u16) anyerror!void,
++        /// Optional best-effort active-inference NVMe keepalive touch (prevents APST sleep during cache-hit runs).
++        keepalive: ?*const fn (ptr: *anyopaque, now_ns: u64) void = null,
+     };
+ };
+ 
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index 529ff2b0..4a7fcb7d 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -327,6 +327,104 @@ pub fn reapBatchEnv() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_REAP_BATCH", false);
+ }
+ 
++/// TF_DSV41_ENGRAM_KEEPALIVE_MS: active-inference NVMe keepalive interval in ms (default 25; 0 disables).
++pub fn keepaliveMsEnv() !u32 {
++    return @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_KEEPALIVE_MS", 25);
++}
++
++/// Active-inference-only NVMe APST keepalive thread: sleeps indefinitely when idle (zero disk wear),
++/// and issues one 4 KiB O_DIRECT pread every `interval_ns` during active inference if no genuine read ran.
++pub const Keepalive = struct {
++    mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
++    cv: std.c.pthread_cond_t = .{},
++    fd: linux.fd_t,
++    last_io_ns: *std.atomic.Value(u64),
++    buf: []align(page) u8,
++    interval_ns: u64,
++    hold_ns: u64 = 250 * std.time.ns_per_ms,
++    active_until_ns: u64 = 0,
++    awake: bool = false,
++    stop: bool = false,
++    pings: u64 = 0,
++    errors: u64 = 0,
++    thread: ?std.Thread = null,
++
++    pub fn start(gpa: std.mem.Allocator, fd: linux.fd_t, last_io_ns: *std.atomic.Value(u64), interval_ms: u32) !*Keepalive {
++        const ka = try gpa.create(Keepalive);
++        errdefer gpa.destroy(ka);
++        const buf = try gpa.alignedAlloc(u8, .fromByteUnits(page), page);
++        errdefer gpa.free(buf);
++        ka.* = .{
++            .fd = fd,
++            .last_io_ns = last_io_ns,
++            .buf = buf,
++            .interval_ns = @as(u64, interval_ms) * std.time.ns_per_ms,
++        };
++        ka.thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, keepaliveMain, .{ka});
++        return ka;
++    }
++
++    pub fn touch(ka: *Keepalive, now_ns: u64) void {
++        _ = std.c.pthread_mutex_lock(&ka.mu);
++        const until = now_ns + ka.hold_ns;
++        if (until > ka.active_until_ns) ka.active_until_ns = until;
++        const wake = !ka.awake;
++        _ = std.c.pthread_mutex_unlock(&ka.mu);
++        if (wake) _ = std.c.pthread_cond_signal(&ka.cv);
++    }
++
++    pub fn deinit(ka: *Keepalive, gpa: std.mem.Allocator) void {
++        _ = std.c.pthread_mutex_lock(&ka.mu);
++        ka.stop = true;
++        _ = std.c.pthread_cond_broadcast(&ka.cv);
++        _ = std.c.pthread_mutex_unlock(&ka.mu);
++        if (ka.thread) |t| t.join();
++        if (ka.pings > 0 or ka.errors > 0) {
++            std.log.scoped(.dsv41).info("engram keepalive: {d} pings, {d} errors", .{ ka.pings, ka.errors });
++        }
++        gpa.free(ka.buf);
++        gpa.destroy(ka);
++    }
++
++    fn keepaliveMain(ka: *Keepalive) void {
++        _ = std.c.pthread_mutex_lock(&ka.mu);
++        defer _ = std.c.pthread_mutex_unlock(&ka.mu);
++        while (!ka.stop) {
++            const now = nowNs();
++            if (now >= ka.active_until_ns) {
++                ka.awake = false;
++                _ = std.c.pthread_cond_wait(&ka.cv, &ka.mu);
++                continue;
++            }
++            ka.awake = true;
++            const last = ka.last_io_ns.load(.monotonic);
++            if (last == 0 or now >= last + ka.interval_ns) {
++                _ = std.c.pthread_mutex_unlock(&ka.mu);
++                const rc = dio.pread(ka.fd, ka.buf.ptr, page, 0);
++                const done_ns = nowNs();
++                _ = std.c.pthread_mutex_lock(&ka.mu);
++                if (linux.errno(rc) == .SUCCESS and rc == page) {
++                    ka.last_io_ns.store(done_ns, .monotonic);
++                    ka.pings += 1;
++                } else {
++                    ka.errors += 1;
++                    ka.last_io_ns.store(done_ns, .monotonic);
++                }
++                continue;
++            }
++            const wake_at = @min(ka.active_until_ns, last + ka.interval_ns);
++            const wait_ns = if (wake_at > now) @min(wake_at - now, 50 * std.time.ns_per_ms) else 0;
++            if (wait_ns == 0) continue;
++            var rt: std.c.timespec = undefined;
++            _ = std.c.clock_gettime(.REALTIME, &rt);
++            const total_nsec: i64 = @as(i64, @intCast(rt.nsec)) + @as(i64, @intCast(wait_ns));
++            rt.sec += @divTrunc(total_nsec, std.time.ns_per_s);
++            rt.nsec = @mod(total_nsec, std.time.ns_per_s);
++            _ = std.c.pthread_cond_timedwait(&ka.cv, &ka.mu, &rt);
++        }
++    }
++};
++
+ /// TF_DSV41_ENGRAM_QD: the reader threads without io_uring (default 64; 0: none, reads serial).
+ pub fn poolThreads() !u32 {
+     return @import("sys").environment.read(u32, "TF_DSV41_ENGRAM_QD", 64);
+@@ -556,10 +654,13 @@ fn submitBatch(r: *Rows, bi: u32) !void {
+             bp.left += 1;
+         }
+         try flushSq(r, g);
++        if (bp.ext.len > 0) r.last_io_ns.store(nowNs(), .monotonic);
+     } else if (r.aio != null) {
+         try r.aioSubmit(bi, t);
++        if (bp.ext.len > 0) r.last_io_ns.store(nowNs(), .monotonic);
+     } else {
+         for (bp.ext) |e| try r.readExtent(t, bp.buf[e.at..][0..@intCast(e.len)], e.off);
++        if (bp.ext.len > 0) r.last_io_ns.store(nowNs(), .monotonic);
+     }
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index ef0be240..34b8e02e 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -43,6 +43,8 @@ pub const Rows = struct {
+     uniq: std.ArrayList(u64) = .empty,
+     recs: std.ArrayList([*]const u8) = .empty,
+     want: std.ArrayList(u32) = .empty,
++    last_io_ns: std.atomic.Value(u64) = .init(0),
++    ka: ?*engram_io.Keepalive = null,
+ 
+     /// Opens rank `rank` of `world`'s shard of every Engram layer in `layer_ids` under `dir`, `cap` records a layer.
+     pub fn open(gpa: std.mem.Allocator, dir: []const u8, rank: u32, world: u32, layer_ids: []const u32, cap: u32) !*Rows {
+@@ -88,6 +90,16 @@ pub const Rows = struct {
+             } else if (!quiet) std.log.scoped(.dsv41).warn("engram: no io_uring ({t}) and TF_DSV41_ENGRAM_QD=0; rows are read when a window needs them", .{e});
+             break :blk null;
+         };
++        const ka_ms = engram_io.keepaliveMsEnv() catch 25;
++        if (ka_ms > 0 and r.tables.len > 0 and r.tables[0].direct and r.tables[0].size >= page) {
++            r.ka = engram_io.Keepalive.start(gpa, r.tables[0].fd, &r.last_io_ns, ka_ms) catch |e| blk: {
++                if (!quiet) std.log.scoped(.dsv41).warn("engram: keepalive start failed ({t}); continuing without keepalive", .{e});
++                break :blk null;
++            };
++            if (r.ka != null and !quiet) {
++                std.log.scoped(.dsv41).info("engram: NVMe keepalive on (interval={d} ms, active-only, O_DIRECT)", .{ka_ms});
++            }
++        }
+         return r;
+     }
+ 
+@@ -112,6 +124,10 @@ pub const Rows = struct {
+         r.closeChecked() catch {}; // Failed drains retain the Rows owner, tables, fd and every destination.
+     }
+     pub fn closeChecked(r: *Rows) !void {
++        if (r.ka) |ka| {
++            ka.deinit(r.gpa);
++            r.ka = null;
++        }
+         // every read in flight lands before its buffer goes
+         for (r.batches.items, 0..) |*b, i| if (b.in_use) {
+             try r.drain(@intCast(i));
+@@ -133,7 +149,12 @@ pub const Rows = struct {
+ 
+     /// engram_host's interface to these rows.
+     pub fn source(r: *Rows) eh.Source {
+-        return .{ .ptr = r, .vtable = &.{ .issue = issueFn, .rows = rowsFn } };
++        return .{ .ptr = r, .vtable = &.{ .issue = issueFn, .rows = rowsFn, .keepalive = keepaliveFn } };
++    }
++
++    fn keepaliveFn(p: *anyopaque, now_ns: u64) void {
++        const r: *Rows = @ptrCast(@alignCast(p));
++        if (r.ka) |ka| ka.touch(now_ns);
+     }
+ 
+     fn issueFn(p: *anyopaque, li: usize, idx: []const i64) anyerror!void {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 33958ede..d343c35e 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -140,6 +140,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_DIR", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's packed Engram tables" },
+     .{ .name = "TF_DSV41_ENGRAM_VERIFY", .scope = .metal, .kind = .word, .words = &.{ "sample", "full" }, .forms = "sample or full (full also checks every byte of the Engram tables at boot)" },
+     .{ .name = "TF_DSV41_ENGRAM_CACHE", .scope = .dsv41, .kind = .u32, .forms = "a whole Engram record count a layer from 0 to 4294967295 (default 4194304)" },
++    .{ .name = "TF_DSV41_ENGRAM_KEEPALIVE_MS", .scope = .dsv41, .kind = .u32, .max = 5000, .forms = "active-inference NVMe APST keepalive interval in ms (default 25; 0 disables)" },
+     .{ .name = "TF_DSV41_MARKOV_GPU", .scope = .metal, .kind = .flag, .forms = "0 or 1 (0 draws DSpark drafts on the host from each row's 64 best logits; default 1)" },
+     .{ .name = "TF_DSV41_MARKOV_TOPK", .scope = .metal, .kind = .u32, .max = 256, .forms = "0 (full-vocab GPU chain only) or 1 to 256 top-K candidates for filtered GPU Markov sampling (default 64)" },
+     .{ .name = "TF_DSV41_MARKOV_FULL", .scope = .dsv41, .kind = .u32, .max = 2, .forms = "0 (off), 1 (FULL3), or 2 (FULL3+FULL5 graphed two-rank full-vocab Markov-Gumbel chain; default 2)" },
+-- 
+2.43.0
+

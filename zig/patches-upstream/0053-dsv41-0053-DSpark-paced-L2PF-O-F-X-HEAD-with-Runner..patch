@@ -1,0 +1,266 @@
+From 20f6b79ad90a4f2d466a87f9272b23569a7c8158 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:41:01 +0200
+Subject: [PATCH 53/58] dsv41: 0053 DSpark paced L2PF (O/F/X/HEAD) with
+ Runner.rows guard
+
+---
+ zig/src/families/deepseek_v41/block.zig       |  1 +
+ .../families/deepseek_v41/block_prefetch.zig  | 21 +++++++++++
+ zig/src/families/deepseek_v41/dspark_emit.zig | 11 +++++-
+ zig/src/families/deepseek_v41/dspark_gpu.zig  |  6 ++-
+ .../deepseek_v41/dspark_gpu_device.zig        |  6 ++-
+ .../families/deepseek_v41/dspark_slots.zig    |  3 ++
+ .../deepseek_v41/dspark_slots_device.zig      |  6 ++-
+ zig/src/families/deepseek_v41/l2pf.zig        | 37 ++++++++++++++++++-
+ .../families/deepseek_v41/serve_engine.zig    |  1 +
+ .../deepseek_v41/serve_knobs_apply.zig        |  1 +
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 11 files changed, 89 insertions(+), 5 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index a39455f7..2ccf619f 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -78,6 +78,7 @@ pub const Options = struct {
+     l2pf_pace_gbps: f64 = 150,
+     l2pf_pace_ctas: i64 = 2,
+     l2pf_site_mask: u8 = 7,
++    ds_l2pf_mask: u8 = 8, // TF_DSV41_DS_L2PF_MASK: DSpark paced L2PF bitmask (1=O, 2=F, 4=X, 8=HEAD)
+     l2pf_o_no_ix: bool = false,
+     l2pf_f2: bool = false,
+     engram_wkv_shard: bool = false,
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index 49665b96..cf264c30 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -171,3 +171,24 @@ pub fn prefetchHead(e: *Emitter) !void {
+     if (e.o.l2pf_budget_head < 16) return;
+     try e.paced("s.head.pf", e.takeBudget(try e.srcSizes(try e.headSources()), e.o.l2pf_budget_head));
+ }
++
++/// DSpark-specific paced L2PF sites gated independently by `e.o.ds_l2pf_mask` (1=O, 2=F, 4=X, 8=HEAD).
++pub fn dsPrefetchO(e: *Emitter, L: u32) !void {
++    if (e.o.format == .release_fp8 or (e.o.ds_l2pf_mask & 1) == 0) return;
++    try e.paced(try e.fmt("s.L{d}.pf.o", .{L}), e.takeBudget(try e.srcSizes(try e.l2pfSources(L, .o)), e.o.siteBudget(.o)));
++}
++
++pub fn dsPrefetchF(e: *Emitter, L: u32) !void {
++    if (e.o.format == .release_fp8 or (e.o.ds_l2pf_mask & 2) == 0) return;
++    try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), e.takeBudget(try e.srcSizes(try e.l2pfSources(L, .f)), e.o.siteBudget(.f)));
++}
++
++pub fn dsPrefetchX(e: *Emitter, nxt: u32) !void {
++    if (e.o.format == .release_fp8 or (e.o.ds_l2pf_mask & 4) == 0) return;
++    try e.paced(try e.fmt("s.L{d}.pf.x", .{nxt}), e.takeBudget(try e.srcSizes(try e.l2pfSources(nxt, .x)), e.o.siteBudget(.x)));
++}
++
++pub fn dsPrefetchHead(e: *Emitter) !void {
++    if (e.o.format == .release_fp8 or (e.o.ds_l2pf_mask & 8) == 0) return;
++    try prefetchHead(e);
++}
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index 6e6eccc1..e6fcfc8e 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -4,6 +4,7 @@ const std = @import("std");
+ const dk = @import("dsv41_kernels");
+ const calls = @import("block_calls.zig");
+ const block = @import("block.zig");
++const block_prefetch = @import("block_prefetch.zig");
+ const moe = @import("block_moe.zig");
+ const Config = @import("config.zig").Config;
+ const E = block.Emitter;
+@@ -233,6 +234,7 @@ const Ds = struct {
+         if (!e.kvNormStoreOn()) try d.rms(kv, try e.weight("L{d}.attn.kv_norm", .{L}, .f32, &.{hd}), kvn, hd);
+         const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
+         try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = if (e.o.r1) qa else qn, .y = q, .k = cf.q_lora, .n = @intCast(H * hd) }}, qnorm);
++        try block_prefetch.dsPrefetchO(e, L);
+         const q_in: Arg = if (e.o.r1)
+             try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, 0)
+         else blk: {
+@@ -382,17 +384,24 @@ const Ds = struct {
+         const n = e.n;
+         try e.glue("ds_embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }), try d.i64s(d.st.ids(), &.{n}) });
+         var bs: [8]u32 = undefined;
+-        for (blocks(d.cfg(), &bs), 0..) |L, i| {
++        const blks = blocks(d.cfg(), &bs);
++        for (blks, 0..) |L, i| {
+             if (i > 0) e.begin = .layer;
+             e.layer_ratio = 0;
+             if (i == 0) try moe.mhc(e, L, "hc_attn", .site1) else try d.site(L, "hc_attn", "moe");
+             try d.attention(L);
++            try block_prefetch.dsPrefetchF(e, L);
+             if (e.o.r1)
+                 try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, n, D }) })
+             else
+                 try e.glue("exchange_f32", &.{ try e.buf("L.part", .{}, .f32, &.{ n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, n, D }) });
+             try d.site(L, "hc_ffn", "attn");
+             try moe.moe(e, L);
++            if (i + 1 < blks.len) {
++                try block_prefetch.dsPrefetchX(e, blks[i + 1]);
++            } else {
++                try block_prefetch.dsPrefetchHead(e);
++            }
+             if (e.o.r1 and e.o.format != .release_fp8)
+                 try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) })
+             else
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu.zig b/zig/src/families/deepseek_v41/dspark_gpu.zig
+index 8541d71e..de78c54d 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu.zig
+@@ -417,7 +417,11 @@ pub const GpuPass = struct {
+             return x.devCollect(x.f.comm.rank() == 0 or x.f.link == null);
+         }
+         try x.stagePass(anchor, start);
+-        try x.f.runner.window(x.pass_calls);
++        const r = x.f.runner;
++        const old_rows = r.rows;
++        defer r.rows = old_rows;
++        r.rows = @intCast(x.f.cfg.dspark_block);
++        try r.window(x.pass_calls);
+     }
+ 
+     pub const devOn = gpu_device.devOn;
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu_device.zig b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+index 8fe7870d..5b008734 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+@@ -117,7 +117,11 @@ pub fn devLaunch(x: *GpuPass, anchor: u32, start: u64) !void {
+ pub fn passBody(ctx: *anyopaque, stream: cuda.Stream) anyerror!void {
+     const x: *GpuPass = @ptrCast(@alignCast(ctx));
+     _ = stream; // the runner's stream
+-    try x.f.runner.window(x.pass_calls);
++    const r = x.f.runner;
++    const old_rows = r.rows;
++    defer r.rows = old_rows;
++    r.rows = @intCast(x.f.cfg.dspark_block);
++    try r.window(x.pass_calls);
+ }
+ 
+ /// The device pass's results on the host (`unpack`: rank 0's chain reads them), a check's comparison, the verdict.
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index b5783ad9..bf530927 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -600,6 +600,9 @@ pub const SlotPass = struct {
+         x.stats.passes += 1;
+         x.stats.slots += ms.len;
+         r.glue = .{ .ctx = x, .run = glueFn };
++        const old_rows = r.rows;
++        defer r.rows = old_rows;
++        r.rows = @intCast(ms.len * n);
+         try r.window(x.programs[ms.len - 1]);
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 6cd72c44..93e4fe1b 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -664,7 +664,11 @@ pub fn groupBody(ctx: *anyopaque, stream: cuda.Stream) anyerror!void {
+         x.programs_by_w[x.cur_width].?[x.cur_k - 1]
+     else
+         x.programs[x.cur_k - 1];
+-    try x.f.runner.window(pg);
++    const r = x.f.runner;
++    const old_rows = r.rows;
++    defer r.rows = old_rows;
++    r.rows = @intCast(x.cur_k * x.cur_width);
++    try r.window(pg);
+ }
+ 
+ // glue ---------------------------------------------------------------------------------------------------------
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+index bc835f6f..c7e11e85 100644
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -147,6 +147,41 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+         try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
+         p.tables += 1;
+     };
++    var ds_tables: usize = 0;
++    var ds_bs: [8]u32 = undefined;
++    for (@import("dspark_emit.zig").blocks(f.cfg, &ds_bs)) |L| for (std.enums.values(block.Emitter.L2Site)) |site| {
++        const role = try std.fmt.bufPrint(&nb, "s.L{d}.pf.{t}", .{ L, site });
++        const table = r.addressOf(role) orelse continue;
++        const srcs = e.l2pfSources(L, site) catch |err| {
++            log.warn("l2pf: DSpark {s} skipped ({t})", .{ role, err });
++            continue;
++        };
++        const at = try a.alloc(?Located, srcs.len);
++        var loc_ok = true;
++        for (srcs, at) |x, *y| y.* = locate(r, weights, x) catch |err| {
++            log.warn("l2pf: DSpark {s} locate failed ({t})", .{ role, err });
++            loc_ok = false;
++            break;
++        };
++        if (!loc_ok) continue;
++        const budget = f.opts.siteBudget(site);
++        var spans: std.ArrayList(Span) = .empty;
++        try take(&spans, a, srcs, at, budget);
++        const want = rowsOf(srcs, budget);
++        if (spans.items.len != want) {
++            log.warn("l2pf: DSpark {s} resolves {d} spans, expected {d} (skipping DS site)", .{ role, spans.items.len, want });
++            continue;
++        }
++        const words = try a.alloc(i64, 2 * spans.items.len);
++        for (spans.items, 0..) |sp, i| {
++            words[2 * i] = @intCast(sp.addr);
++            words[2 * i + 1] = @intCast(sp.bytes);
++            p.bytes[@backingInt(site)] += sp.bytes;
++        }
++        try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
++        p.tables += 1;
++        ds_tables += 1;
++    };
+     var head_bytes: u64 = 0;
+     if (f.opts.l2pf_budget_head >= 16) if (r.addressOf("s.head.pf")) |table| {
+         const srcs = try e.headSources();
+@@ -169,7 +204,7 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+         p.tables += 1;
+     };
+     r.l2pf = &p.side;
+-    log.info("l2pf: bulk, O={d:.1}/F={d:.1}/X={d:.1}/H={d:.1} MiB (mask={d}, f2={}, o_no_ix={}, engram_late={}, delay={d:.1}us), {d} tables (o {d:.1} / f {d:.1} / x {d:.1} / h {d:.1} MiB), paced at {d:.0} GB/s on {d} CTAs, windows <= {d} rows", .{ mib(f.opts.siteBudget(.o)), mib(f.opts.siteBudget(.f)), mib(f.opts.siteBudget(.x)), mib(f.opts.l2pf_budget_head), f.opts.l2pf_site_mask, f.opts.l2pf_f2, f.opts.l2pf_o_no_ix, f.opts.l2pf_engram_late, @as(f64, @floatFromInt(f.opts.l2pf_delay_ns)) / 1000.0, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), mib(head_bytes), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
++    log.info("l2pf: bulk, O={d:.1}/F={d:.1}/X={d:.1}/H={d:.1} MiB (mask={d}, ds_mask={d}, ds_tables={d}, f2={}, o_no_ix={}, engram_late={}, delay={d:.1}us), {d} tables (o {d:.1} / f {d:.1} / x {d:.1} / h {d:.1} MiB), paced at {d:.0} GB/s on {d} CTAs, windows <= {d} rows", .{ mib(f.opts.siteBudget(.o)), mib(f.opts.siteBudget(.f)), mib(f.opts.siteBudget(.x)), mib(f.opts.l2pf_budget_head), f.opts.l2pf_site_mask, f.opts.ds_l2pf_mask, ds_tables, f.opts.l2pf_f2, f.opts.l2pf_o_no_ix, f.opts.l2pf_engram_late, @as(f64, @floatFromInt(f.opts.l2pf_delay_ns)) / 1000.0, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), mib(head_bytes), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
+     return p;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 4e8cf98b..fdfb01b7 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -248,6 +248,7 @@ pub const Served = struct {
+             "TF_DSV41_L2PF_ENGRAM_LATE",
+             "TF_DSV41_L2PF_PACE_GBPS",
+             "TF_DSV41_L2PF_SITE_MASK",
++            "TF_DSV41_DS_L2PF_MASK",
+             "TF_DSV41_L2PF_O_NO_IX",
+             "TF_DSV41_L2PF_F2",
+             "TF_DSV41_DSPARK_WIDTH",
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 68606f4b..9a989971 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -62,6 +62,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+         if (gbps > 0.0) f.opts.l2pf_pace_gbps = gbps;
+     }
+     f.opts.l2pf_site_mask = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_L2PF_SITE_MASK", 7));
++    f.opts.ds_l2pf_mask = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_DS_L2PF_MASK", 8));
+     f.opts.l2pf_o_no_ix = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_O_NO_IX", false);
+     f.opts.l2pf_f2 = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_F2", false);
+     f.opts.l2pf_engram_late = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_ENGRAM_LATE", true);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index c74925e6..cdb49054 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -27,6 +27,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DENSE_GB10_MTP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DENSE_PDL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_L2PF_SITE_MASK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 7, .forms = "bitmask 0..7 (bit0=o, bit1=f, bit2=x)" },
++    .{ .name = "TF_DSV41_DS_L2PF_MASK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 15, .forms = "DSpark paced L2PF bitmask 0..15 (1=O, 2=F, 4=X, 8=HEAD; default 8)" },
+     .{ .name = "TF_DSV41_L2PF_O_NO_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_L2PF_F2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_L2PF_O_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .o (0 = TF_DSV41_L2PF_MB)" },
+-- 
+2.43.0
+

@@ -1,0 +1,547 @@
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index 0cef874d..0cb01753 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -642,6 +642,328 @@ dsv41_sampling_nucleus_choose(const float* __restrict__ g, const double* __restr
+     }
+ }
+ 
++// Fast batched parallel nucleus pipeline (k <= 128, single combined RoCE allGather):
++// 1. dsv41_sampling_nuc_top_part:  grid=(parts, n), block=256 -> top-k keys per partition (8*n CTAs across SMs).
++// 2. dsv41_sampling_nuc_top_merge: grid=(n), block=512 -> bitonic sort into packed[r * row_stride + 0..2k-1], row_stride = 2k+4.
++// 3. dsv41_sampling_stats_sum_fast: grid=(chunks, n), block=256 -> FP32 SFU expf sum reusing packed[r*row_stride] as exact row_max.
++// 4. dsv41_sampling_stats_fin_pack: grid=(n), block=32 -> writes double (max, sum) into packed[r*row_stride + 2k..2k+3].
++// 5. One RoCE allGather over n*(2k+4) floats.
++// 6. dsv41_sampling_nucleus_choose_packed: exact FP64 nucleus choose with 1e-4 fallback guard (bit-identical to FP64 wholeRow).
++
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_sampling_nuc_top_part(const float* __restrict__ lg, long long ld, int C, int k, int parts,
++                            unsigned long long* __restrict__ part_keys) {
++    using namespace dsv41_sampling_gpu;
++    __shared__ int hist[256];
++    __shared__ unsigned long long s_prefix, s_mask;
++    __shared__ int s_need, s_done, s_n;
++    const int tid = threadIdx.x;
++    const int part = blockIdx.x;
++    const int r = blockIdx.y;
++    const float* row = lg + (long long)r * ld;
++    const int chunk = (C + parts - 1) / parts;
++    const int c0 = part * chunk;
++    const int c1 = (c0 + chunk < C) ? (c0 + chunk) : C;
++    const int n_part = c1 > c0 ? (c1 - c0) : 0;
++    const int c = n_part < k ? n_part : k;
++    unsigned long long* o = part_keys + ((long long)r * parts + part) * k;
++    if (c == 0) {
++        for (int i = tid; i < k; i += 256) o[i] = 0ull;
++        return;
++    }
++    if (tid == 0) { s_prefix = 0; s_mask = 0; s_need = c; s_done = 0; }
++    __syncthreads();
++    for (int shift = 56; shift >= 0; shift -= 8) {
++        hist[tid] = 0;
++        __syncthreads();
++        const unsigned long long prefix = s_prefix, mask = s_mask;
++        for (int i = c0 + tid; i < c1; i += 256) {
++            const unsigned long long u = gb_logit_key(row[i], (unsigned int)i);
++            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255], 1);
++        }
++        __syncthreads();
++        if (tid == 0) {
++            int need = s_need, d = 255;
++            for (; d > 0 && hist[d] < need; --d) need -= hist[d];
++            s_need = need;
++            s_prefix = prefix | ((unsigned long long)d << shift);
++            s_mask = mask | (255ull << shift);
++            s_done = hist[d] == need;
++        }
++        __syncthreads();
++        if (s_done) break;
++    }
++    const unsigned long long prefix = s_prefix, mask = s_mask;
++    if (tid == 0) s_n = 0;
++    __syncthreads();
++    for (int i = c0 + tid; i < c1; i += 256) {
++        const unsigned long long u = gb_logit_key(row[i], (unsigned int)i);
++        if ((u & mask) >= prefix) {
++            const int at = atomicAdd(&s_n, 1);
++            if (at < k) o[at] = u;
++        }
++    }
++    for (int i = c + tid; i < k; i += 256) o[i] = 0ull;
++}
++
++extern "C" __global__ void __launch_bounds__(512)
++dsv41_sampling_nuc_top_merge(const float* __restrict__ lg, long long ld, int C, int k, int id0, int parts,
++                             const unsigned long long* __restrict__ part_keys, float* __restrict__ out,
++                             int row_stride) {
++    __shared__ unsigned long long key_sh[1024];
++    const int tid = threadIdx.x;
++    const int r = blockIdx.x;
++    const float* row = lg + (long long)r * ld;
++    float* o = out + (long long)r * row_stride;
++    const int total = parts * k;
++    int m = 1;
++    while (m < total) m <<= 1;
++    const unsigned long long* pk = part_keys + (long long)r * total;
++    for (int i = tid; i < m; i += blockDim.x) key_sh[i] = (i < total) ? pk[i] : 0ull;
++    __syncthreads();
++    for (int size = 2; size <= m; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = tid; i < m; i += blockDim.x) {
++                const int j = i ^ stride;
++                if (j > i) {
++                    const bool desc = (i & size) == 0;
++                    const unsigned long long a = key_sh[i], b = key_sh[j];
++                    if (desc ? a < b : a > b) { key_sh[i] = b; key_sh[j] = a; }
++                }
++            }
++            __syncthreads();
++        }
++    }
++    const int c = C < k ? C : k;
++    for (int i = tid; i < k; i += blockDim.x) {
++        if (i < c) {
++            const int col = (int)(0xFFFFFFFFull - (key_sh[i] & 0xFFFFFFFFull));
++            o[i] = row[col];
++            o[k + i] = __int_as_float(id0 + col);
++        } else {
++            o[i] = -__int_as_float(0x7F800000);
++            o[k + i] = __int_as_float(-1);
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_sampling_stats_sum_fast(const float* __restrict__ lg, long long ld, int C, int chunk,
++                              const float* __restrict__ packed, int row_stride,
++                              const dsv41_sampling_gpu::NucleusRowParam* __restrict__ params,
++                              double* __restrict__ psum) {
++    using namespace dsv41_sampling_gpu;
++    __shared__ double red[8];
++    const int r = blockIdx.y;
++    const int chunks = gridDim.x;
++    const float* row = lg + (long long)r * ld;
++    const float max_f = packed[(long long)r * row_stride];
++    const double tt = params[r].temp > 1e-6 ? params[r].temp : 1e-6;
++    const float inv_t = (float)(1.0 / tt);
++    const int c0 = blockIdx.x * chunk;
++    const int c1 = min(C, c0 + chunk);
++    float s_f = 0.0f;
++    if (isfinite(max_f)) {
++        for (int c = c0 + threadIdx.x; c < c1; c += 256) {
++            const float arg = (row[c] - max_f) * inv_t;
++            if (arg >= -88.0f) s_f += expf(arg);
++        }
++    }
++    double s = (double)s_f;
++    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, o);
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    if (lane == 0) red[warp] = s;
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        double v = 0.0;
++        for (int w = 0; w < 8; ++w) v += red[w];
++        psum[(long long)r * chunks + blockIdx.x] = v;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_sampling_stats_fin_pack(const double* __restrict__ psum, int chunks, float* __restrict__ packed,
++                              int k, int row_stride) {
++    if (threadIdx.x != 0) return;
++    const long long r = blockIdx.x;
++    double s = 0.0;
++    for (int j = 0; j < chunks; ++j) s += psum[r * chunks + j];
++    float* row = packed + r * row_stride;
++    double* st = reinterpret_cast<double*>(row + 2 * k);
++    st[0] = (double)row[0];
++    st[1] = s;
++}
++
++extern "C" __global__ void __launch_bounds__(dsv41_sampling_gpu::NT)
++dsv41_sampling_nucleus_choose_packed(const float* __restrict__ g, int W, int n, int k, int row_stride,
++                                     const dsv41_sampling_gpu::NucleusRowParam* __restrict__ params,
++                                     long long* __restrict__ out_dev,
++                                     long long* __restrict__ out_status) {
++    using namespace dsv41_sampling_gpu;
++    __shared__ unsigned long long keys[NUC_MAX];
++    __shared__ double s_w[NUC_MAX];
++    __shared__ double s_z, s_s0;
++    __shared__ int s_keep, s_ok_init;
++    __shared__ double s_sc[NT / 32];
++    __shared__ int s_idx[NT / 32];
++
++    const int r = blockIdx.x;
++    const int t = threadIdx.x;
++    const int C = W * k;
++    if (C > NUC_MAX) {
++        if (t == 0) { out_dev[r] = 0; out_status[r] = -1; }
++        return;
++    }
++
++    for (int i = t; i < C; i += NT) {
++        const int w = i / k;
++        const int j = i - w * k;
++        const float* row = g + ((long long)w * n + r) * row_stride;
++        const unsigned int id = __float_as_uint(row[k + j]);
++        keys[i] = gb_logit_key(row[j], id);
++    }
++    int m = 1;
++    while (m < C) m <<= 1;
++    for (int i = C + t; i < m; i += NT) keys[i] = 0ull;
++    __syncthreads();
++
++    for (int size = 2; size <= m; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = t; i < m; i += NT) {
++                const int j = i ^ stride;
++                if (j > i) {
++                    const bool desc = (i & size) == 0;
++                    const unsigned long long a = keys[i], b = keys[j];
++                    if (desc ? a < b : a > b) { keys[i] = b; keys[j] = a; }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    const NucleusRowParam pr = params[r];
++    const int n_cand = (pr.count > 0 && pr.count < C) ? pr.count : C;
++    const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++
++    if (t == 0) {
++        const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++        double max_m = neg_inf;
++        for (int w = 0; w < W; ++w) {
++            const double* st = reinterpret_cast<const double*>(g + ((long long)w * n + r) * row_stride + 2 * k);
++            if (st[0] > max_m) max_m = st[0];
++        }
++        double z = 0.0;
++        for (int w = 0; w < W; ++w) {
++            const double* st = reinterpret_cast<const double*>(g + ((long long)w * n + r) * row_stride + 2 * k);
++            if (st[0] != neg_inf) z += st[1] * exp(st[0] / tt - max_m / tt);
++        }
++        const double top = (double)gb_key_val(keys[0]);
++        if (n_cand >= 2 && isfinite(top) && isfinite(z) && z > 0.0 && top == max_m) {
++            s_z = z;
++            s_s0 = top / tt;
++            s_ok_init = 1;
++        } else {
++            s_ok_init = 0;
++            s_keep = -1;
++        }
++    }
++    __syncthreads();
++
++    if (s_ok_init) {
++        const double s0 = s_s0;
++        for (int j = t; j < n_cand; j += NT) {
++            const double x = (double)gb_key_val(keys[j]) / tt;
++            s_w[j] = exp(x - s0);
++        }
++        __syncthreads();
++        if (t == 0) {
++            const double z = s_z;
++            double cum = 0.0;
++            int below = 0;
++            bool ok = true;
++            for (int j = 0; j < n_cand; ++j) {
++                cum += s_w[j] / z;
++                // Wide 1e-4 guard absorbs FP32 SFU expf sum error (<2e-5 worst-case), falling back to exact FP64 wholeRow.
++                if (fabs(cum - pr.top_p) <= 1e-4) { ok = false; break; }
++                if (cum < pr.top_p) {
++                    below++;
++                } else {
++                    break;
++                }
++            }
++            int keep = -1;
++            if (ok) {
++                int kp = below + 1;
++                if (kp < n_cand && gb_key_val(keys[kp - 1]) > gb_key_val(keys[n_cand - 1])) {
++                    if (pr.min_p > 0.0) {
++                        const double floor_val = s0 + log(pr.min_p);
++                        int okc = 0;
++                        for (int j = 0; j < kp; ++j) {
++                            if ((double)gb_key_val(keys[j]) / tt >= floor_val) okc++;
++                        }
++                        if (okc < kp) kp = okc;
++                    }
++                    keep = kp > 1 ? kp : 1;
++                }
++            }
++            s_keep = keep;
++        }
++    }
++    __syncthreads();
++
++    const int keep = s_keep;
++    if (keep < 0) {
++        if (t == 0) {
++            out_dev[r] = (long long)(0xFFFFFFFFull - (keys[0] & 0xFFFFFFFFull));
++            out_status[r] = -1;
++        }
++        return;
++    }
++
++    const unsigned long long base = gb_key_base(pr.seed, pr.pos);
++    double best_sc = -__longlong_as_double(0x7FF0000000000000LL);
++    int best_j = keep;
++    for (int j = t; j < keep; j += NT) {
++        const unsigned long long kk = keys[j];
++        const unsigned long long id = 0xFFFFFFFFull - (kk & 0xFFFFFFFFull);
++        const double sc = (double)gb_key_val(kk) / tt - log(-log(gb_uniform(base, id)));
++        if (best_j == keep || sc > best_sc || (sc == best_sc && j < best_j)) {
++            best_sc = sc;
++            best_j = j;
++        }
++    }
++    for (int o = 16; o > 0; o >>= 1) {
++        const double osc = __shfl_xor_sync(0xFFFFFFFFu, best_sc, o);
++        const int oj = __shfl_xor_sync(0xFFFFFFFFu, best_j, o);
++        if (oj < keep && (best_j == keep || osc > best_sc || (osc == best_sc && oj < best_j))) {
++            best_sc = osc;
++            best_j = oj;
++        }
++    }
++    const int lane = t & 31;
++    const int warp = t >> 5;
++    if (lane == 0) { s_sc[warp] = best_sc; s_idx[warp] = best_j; }
++    __syncthreads();
++
++    if (warp == 0) {
++        double wsc = (lane < NT / 32) ? s_sc[lane] : -__longlong_as_double(0x7FF0000000000000LL);
++        int wj = (lane < NT / 32) ? s_idx[lane] : keep;
++        for (int o = 16; o > 0; o >>= 1) {
++            const double osc = __shfl_xor_sync(0xFFFFFFFFu, wsc, o);
++            const int oj = __shfl_xor_sync(0xFFFFFFFFu, wj, o);
++            if (oj < keep && (wj == keep || osc > wsc || (osc == wsc && oj < wj))) {
++                wsc = osc;
++                wj = oj;
++            }
++        }
++        if (lane == 0) {
++            const long long tok = (long long)(0xFFFFFFFFull - (keys[wj] & 0xFFFFFFFFull));
++            out_dev[r] = tok;
++            out_status[r] = tok;
++        }
++    }
++}
++
+ // Native CUDA DSpark chain (replaces Triton _chain + 4 cuMemcpy2DAsync layout copies):
+ // grid = (S, 1, 1), block = (128, 1, 1); supports C = W*k <= 128, n <= 16, R <= 512.
+ // Compiled with --fmad=false, matching draft/dspark.zig & lanes/sampling.zig.
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index d64b8dfd..9b9a6fae 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -377,7 +377,8 @@ pub const Chain = struct {
+                     const sb = slots * @sizeOf(dk.sampling.Functions.DraftChainSlot);
+                     var sd = cuda.DeviceBuffer.alloc(r.d, @max(sb, 256)) catch null;
+                     var sh = if (sd != null) (cuda.HostBuffer.alloc(r.d, @max(sb, 256)) catch null) else null;
+-                    const md = if (sh != null) (cuda.DeviceBuffer.alloc(r.d, @max(4 * slots * n, 256)) catch null) else null;
++                    // Single contiguous device output buffer [draft, conf, margin] matching x.host results layout for 1 DtoH copy.
++                    const md = if (sh != null) (cuda.DeviceBuffer.alloc(r.d, @max(3 * 4 * slots * n, 256)) catch null) else null;
+                     if (sd != null and sh != null and md != null) {
+                         x.cuda_fns = fns;
+                         x.slots_dev = sd;
+@@ -501,11 +502,14 @@ pub const Chain = struct {
+         const w1 = (r.weights.get("dspark.markov.w1") orelse return error.NoWeight).ptr;
+         const w2 = (r.weights.get("dspark.markov.w2") orelse return error.NoWeight).ptr;
+         const cw: u64 = if (x.conf) (r.weights.get("dspark.conf") orelse return error.NoWeight).ptr else 0;
+-        try x.cuda_fns.?.draftChain(r.stream, gathered, world, k, x.n, group, S, w1, w2, x.bufs[2].ptr, cw, x.hidden, cfg.dspark_markov_rank, x.conf, x.slots_dev.?.ptr, x.bufs[6].ptr, x.bufs[7].ptr, x.margin_dev.?.ptr);
++        const m_stride: usize = x.slots * x.n;
++        const out_base = x.margin_dev.?.ptr;
++        const out_draft = out_base;
++        const out_conf = out_base + 4 * m_stride;
++        const out_margin = out_base + 8 * m_stride;
++        try x.cuda_fns.?.draftChain(r.stream, gathered, world, k, x.n, group, S, w1, w2, x.bufs[2].ptr, cw, x.hidden, cfg.dspark_markov_rank, x.conf, x.slots_dev.?.ptr, out_draft, out_conf, out_margin);
+         const res = x.results();
+-        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(res.draft.ptr), x.bufs[6].ptr, 4 * S * x.n, s), "cuMemcpyDtoHAsync");
+-        if (x.conf) try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(res.conf.ptr), x.bufs[7].ptr, 4 * S * x.n, s), "cuMemcpyDtoHAsync");
+-        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(res.margin.ptr), x.margin_dev.?.ptr, 4 * S * x.n, s), "cuMemcpyDtoHAsync");
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(res.draft.ptr), out_base, 12 * m_stride, s), "cuMemcpyDtoHAsync");
+     }
+ 
+     fn issue(x: *Chain, r: *run.Runner, cfg: anytype, w: anytype, o: anytype, S: usize, a: Args) !void {
+diff --git a/zig/src/families/deepseek_v41/sampling_gpu.zig b/zig/src/families/deepseek_v41/sampling_gpu.zig
+index 4e50e152..053a2f81 100644
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -301,16 +301,7 @@ pub const GpuSampler = struct {
+         const k = @min(count, x.p.min_cols);
+         const dev = x.gpu.device();
+         const vt = dev.vtable;
+-        const row_f32 = 2 * k;
+         const span = lg + 4 * @as(u64, r0) * V;
+-        const packed_ = try vt.scratch(dev.ptr, 0, 4 * n * row_f32);
+-        const gathered = try vt.scratch(dev.ptr, 1, 4 * W * n * row_f32);
+-        const st = try vt.scratch(dev.ptr, 2, 16 * n);
+-        const stats_dev = try vt.scratch(dev.ptr, 3, 16 * W * n);
+-        try vt.top(dev.ptr, span, n, V, k, x.p.lo orelse @intCast(f.comm.rank() * V), packed_);
+-        try f.comm.allGather(packed_, gathered, n * row_f32, .f32, stream.handle);
+-        for (segs) |g| try vt.stats(dev.ptr, lg + 4 * @as(u64, g.row0) * V, g.n, V, g.s.temperature, st + 16 * (g.row0 - r0));
+-        try f.comm.allGather(st, stats_dev, 2 * n, .f64, stream.handle);
+ 
+         const NParam = @import("dsv41_kernels").sampling.Functions.NucleusRowParam;
+         const pbytes = @sizeOf(NParam) * n;
+@@ -327,7 +318,31 @@ pub const GpuSampler = struct {
+             }
+         }
+         try cuda.DeviceBuffer.uploadAsync(x.params_dev.?, 0, std.mem.sliceAsBytes(hp), stream.handle);
+-        try x.gpu.fns.nucleusChoose(stream, gathered, stats_dev, W, n, k, x.params_dev.?.ptr, x.chosen.?.ptr, x.status_dev.?.ptr);
++
++        if (x.gpu.fns.nuc_fast != null and k <= 128) {
++            // Fast batched parallel top-k + FP32-SFU stats + single combined RoCE allGather (100% bit-exact via 1e-4 wholeRow guard).
++            const row_f32 = 2 * k + 4;
++            const chunks = std.math.divCeil(usize, V, @import("dsv41_kernels").sampling.Functions.chunk) catch unreachable;
++            const packed_ = try vt.scratch(dev.ptr, 0, 4 * n * row_f32);
++            const gathered = try vt.scratch(dev.ptr, 1, 4 * W * n * row_f32);
++            const part_keys = try vt.scratch(dev.ptr, 2, 8 * n * 8 * k);
++            const psum = try vt.scratch(dev.ptr, 3, 8 * n * chunks);
++            const id0: u32 = x.p.lo orelse @intCast(f.comm.rank() * V);
++            try x.gpu.fns.nucleusLocalPacked(stream, span, V, n, V, k, id0, x.params_dev.?.ptr, part_keys, psum, packed_);
++            try f.comm.allGather(packed_, gathered, n * row_f32, .f32, stream.handle);
++            try x.gpu.fns.nucleusChoosePacked(stream, gathered, W, n, k, x.params_dev.?.ptr, x.chosen.?.ptr, x.status_dev.?.ptr);
++        } else {
++            const row_f32 = 2 * k;
++            const packed_ = try vt.scratch(dev.ptr, 0, 4 * n * row_f32);
++            const gathered = try vt.scratch(dev.ptr, 1, 4 * W * n * row_f32);
++            const st = try vt.scratch(dev.ptr, 2, 16 * n);
++            const stats_dev = try vt.scratch(dev.ptr, 3, 16 * W * n);
++            try vt.top(dev.ptr, span, n, V, k, x.p.lo orelse @intCast(f.comm.rank() * V), packed_);
++            try f.comm.allGather(packed_, gathered, n * row_f32, .f32, stream.handle);
++            for (segs) |g| try vt.stats(dev.ptr, lg + 4 * @as(u64, g.row0) * V, g.n, V, g.s.temperature, st + 16 * (g.row0 - r0));
++            try f.comm.allGather(st, stats_dev, 2 * n, .f64, stream.handle);
++            try x.gpu.fns.nucleusChoose(stream, gathered, stats_dev, W, n, k, x.params_dev.?.ptr, x.chosen.?.ptr, x.status_dev.?.ptr);
++        }
+         const st_host: []i64 = @alignCast(std.mem.bytesAsSlice(i64, x.pinned.?.bytes[cho_off..][0 .. 8 * n]));
+         try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(st_host.ptr), x.status_dev.?.ptr, 8 * n, stream.handle), "cuMemcpyDtoHAsync");
+         try x.done.?.record(stream);
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 9b88ca62..013bdee6 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -23,6 +23,16 @@ pub const Functions = struct {
+     gpu_pick: ?GpuPick = null,
+     /// Native CUDA DSpark chain kernel (optional; null in older fatbins)
+     draft_chain_fn: ?cuda.Function = null,
++    /// Fast batched parallel GPU nucleus kernels (single combined RoCE allGather, FP32 SFU expf sum)
++    nuc_fast: ?NucFast = null,
++
++    pub const NucFast = struct {
++        top_part: cuda.Function,
++        top_merge: cuda.Function,
++        stats_sum: cuda.Function,
++        stats_fin_pack: cuda.Function,
++        choose_packed: cuda.Function,
++    };
+ 
+     pub const Split = struct { max: cuda.Function, sum: cuda.Function, fin: cuda.Function };
+     pub const GpuPick = struct {
+@@ -104,9 +114,32 @@ pub const Functions = struct {
+             .nucleus_choose = gs[5],
+         };
+         f.draft_chain_fn = m.function("dsv41_draft_chain") catch null;
++        var nfs: [5]cuda.Function = undefined;
++        var nf_ok = true;
++        for (nuc_fast_syms, &nfs) |sym, *x| {
++            x.* = m.function(sym) catch {
++                nf_ok = false;
++                break;
++            };
++        }
++        if (nf_ok) f.nuc_fast = .{
++            .top_part = nfs[0],
++            .top_merge = nfs[1],
++            .stats_sum = nfs[2],
++            .stats_fin_pack = nfs[3],
++            .choose_packed = nfs[4],
++        };
+         return f;
+     }
+ 
++    const nuc_fast_syms = [5][:0]const u8{
++        "dsv41_sampling_nuc_top_part",
++        "dsv41_sampling_nuc_top_merge",
++        "dsv41_sampling_stats_sum_fast",
++        "dsv41_sampling_stats_fin_pack",
++        "dsv41_sampling_nucleus_choose_packed",
++    };
++
+     const split_syms = [3][:0]const u8{ "dsv41_sampling_stats_max", "dsv41_sampling_stats_sum", "dsv41_sampling_stats_fin" };
+     const gpu_pick_syms = [6][:0]const u8{
+         "dsv41_sampling_max_fin",
+@@ -199,6 +232,72 @@ pub const Functions = struct {
+         try cuda.launch.launch(gp.nucleus_choose, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
++    /// Fast batched parallel top-k + FP32-SFU stats packed into `out` [n, 2*k+4] for 1 single RoCE allGather.
++    pub fn nucleusLocalPacked(f: *const Functions, s: cuda.Stream, lg: u64, ld: usize, n: usize, C: usize, k: usize, id0: u32, params: u64, part_keys: u64, psum: u64, out: u64) !void {
++        const nf = f.nuc_fast orelse return error.NoNucFast;
++        if (n < 1 or C < 1 or k < 1 or k > 128) return error.Shape;
++        const parts: usize = 8;
++        const row_stride: usize = 2 * k + 4;
++        const chunks = std.math.divCeil(usize, C, chunk) catch unreachable;
++        {
++            var args: cuda.Args = .{};
++            args.add(lg);
++            args.add(@as(i64, @intCast(ld)));
++            args.add(@as(c_int, @intCast(C)));
++            args.add(@as(c_int, @intCast(k)));
++            args.add(@as(c_int, @intCast(parts)));
++            args.add(part_keys);
++            try cuda.launch.launch(nf.top_part, .{ .grid = .{ .x = @intCast(parts), .y = @intCast(n), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++        }
++        {
++            var args: cuda.Args = .{};
++            args.add(lg);
++            args.add(@as(i64, @intCast(ld)));
++            args.add(@as(c_int, @intCast(C)));
++            args.add(@as(c_int, @intCast(k)));
++            args.add(@as(c_int, @intCast(id0)));
++            args.add(@as(c_int, @intCast(parts)));
++            args.add(part_keys);
++            args.add(out);
++            args.add(@as(c_int, @intCast(row_stride)));
++            try cuda.launch.launch(nf.top_merge, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &args);
++        }
++        {
++            var args: cuda.Args = .{};
++            args.add(lg);
++            args.add(@as(i64, @intCast(ld)));
++            args.add(@as(c_int, @intCast(C)));
++            args.add(@as(c_int, @intCast(chunk)));
++            args.add(out);
++            args.add(@as(c_int, @intCast(row_stride)));
++            args.add(params);
++            args.add(psum);
++            try cuda.launch.launch(nf.stats_sum, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(n), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++        }
++        var args: cuda.Args = .{};
++        args.add(psum);
++        args.add(@as(c_int, @intCast(chunks)));
++        args.add(out);
++        args.add(@as(c_int, @intCast(k)));
++        args.add(@as(c_int, @intCast(row_stride)));
++        try cuda.launch.launch(nf.stats_fin_pack, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn nucleusChoosePacked(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, n: usize, k: usize, params: u64, out_dev: u64, out_status: u64) !void {
++        const nf = f.nuc_fast orelse return error.NoNucFast;
++        const row_stride: usize = 2 * k + 4;
++        var args: cuda.Args = .{};
++        args.add(gathered);
++        args.add(@as(c_int, @intCast(W)));
++        args.add(@as(c_int, @intCast(n)));
++        args.add(@as(c_int, @intCast(k)));
++        args.add(@as(c_int, @intCast(row_stride)));
++        args.add(params);
++        args.add(out_dev);
++        args.add(out_status);
++        try cuda.launch.launch(nf.choose_packed, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++    }
++
+     pub fn draftChain(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, k: usize, n: usize, group: usize, S: usize, w1: u64, w2: u64, hid: u64, cw: u64, D: usize, R: usize, has_conf: bool, slots_dev: u64, out_draft: u64, out_conf: u64, out_margin: u64) !void {
+         const dc = f.draft_chain_fn orelse return error.NoDraftChain;
+         var args: cuda.Args = .{};

@@ -1,0 +1,90 @@
+From 1225db1e8769cba7dce99c2b8a0184bca76b253b Mon Sep 17 00:00:00 2001
+From: neon <neon@local>
+Date: Sat, 12 Dec 2026 21:28:35 +0200
+Subject: [PATCH] 0006: calibration cache Shape.id and v2 env rules
+
+---
+ .../families/deepseek_v41/serve_engine.zig    | 43 ++++++++++++++++++-
+ zig/src/platform/environment_dsv41_rules.zig  |  5 +++
+ 2 files changed, 47 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index b6f21af1..bc31ab8c 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -116,7 +116,7 @@ pub const Served = struct {
+         s.nd = .{};
+         // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
+         const knobs = calib_env.Knobs.fromEnv();
+-        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)) };
++        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)), .id = calibConfigId(dir) };
+         var cal = try calib_env.load(gpa, io, knobs, want, 64);
+         defer if (cal.path) |p| gpa.free(p);
+         if (cal.source == .measure) {
+@@ -197,6 +197,47 @@ pub const Served = struct {
+         return s;
+     }
+ 
++    fn calibConfigId(dir: []const u8) u64 {
++        var h = std.crypto.hash.sha2.Sha256.init(.{});
++        h.update("dsv41-calib-v2-p0006\x00");
++        h.update(dir);
++        h.update("\x00");
++        const keys = [_][:0]const u8{
++            "TF_DSV41_EXPERT_TOPP",
++            "TF_DSV41_X3LD_EPI",
++            "TF_DSV41_X3LD_EPI_PD",
++            "TF_DSV41_X3LD_EPI_SPLIT",
++            "TF_DSV41_LIN2",
++            "TF_DSV41_LIN2_CLUSTER",
++            "TF_DSV41_ROUND_GRAPH",
++            "TF_DSV41_ROUND_GRAPH_HEAD",
++            "TF_DSV41_MHC_PFDEC",
++            "TF_DSV41_COEF_LATE",
++            "TF_DSV41_KV_SKIP_CLEAN_SYNC",
++            "TF_DSV41_ATTN_SPLIT_ROWS",
++            "TF_DSV41_ATTN_SPLIT_SWA_ROWS",
++            "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS",
++            "TF_DSV41_KV_SPLIT_COMPACT",
++            "TF_DSV41_KV_SPLIT_DEDUP",
++            "TF_DSV41_KV_SPLIT_EARLY",
++            "TF_TP_ROCE_CHUNKED_KB",
++            "TF_TP_MAILBOX_MAX_KB",
++            "TF_DSV41_INDEX_BUDGET_MIB",
++            "TF_DSV41_R1",
++        };
++        const env = @import("sys").environment;
++        for (keys) |k| {
++            h.update(k);
++            h.update("=");
++            if (env.Process.get(.{}, k)) |v| h.update(std.mem.trim(u8, v, " \t\r\n"));
++            h.update("\x00");
++        }
++        var digest: [32]u8 = undefined;
++        h.final(&digest);
++        const id = std.mem.readInt(u64, digest[0..8], .little);
++        return if (id == 0) 1 else id;
++    }
++
+     fn syncStream(ctx: *anyopaque) anyerror!void {
+         const m: *model.Model = @ptrCast(@alignCast(ctx));
+         try m.stream.synchronize();
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 48d175a0..de0737f2 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -9,6 +9,11 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_LOOKUP_PLAN", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case)" },
+     .{ .name = "TF_DSV41_COPY_DRAFTER", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GM_V3", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_X3LD_EPI_PD", .scope = .dsv41, .kind = .u32, .min = 1, .max = 2, .forms = "1 or 2" },
++    .{ .name = "TF_DSV41_X3LD_EPI_SPLIT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
++    .{ .name = "TF_DSV41_ATTN_SPLIT_SWA_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
++    .{ .name = "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_OWN_PREFILL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GRAPHS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.43.0
+

@@ -1,0 +1,384 @@
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 9e7f4203..ad192e43 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -197,12 +197,15 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     const iw = try e.buf("L.ix_w", .{}, .bf16, &.{ n, IH });
+     // index layer: fork, side indexer chain, main q group, join, attn; other layers: side SWA store, main q group
+     if (indexer) e.fork();
+-    if (indexer) try e.triton("_plain", .{ n, IH, 1 }, &.{
+-        .{ .name = "X", .arg = x },                                                        .{ .name = "x_rs", .arg = .{ .i = D } },
+-        .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_wp", .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
+-        .{ .name = "OUT", .arg = iw },                                                     .{ .name = "K", .arg = .{ .i = D } },
+-        .{ .name = "N", .arg = .{ .i = IH } },                                             .{ .name = "BK", .arg = .{ .i = 256 } },
+-        .{ .name = "PDL", .arg = .{ .b = false } },                                        .{ .name = "BF16", .arg = .{ .b = true } },
++    if (indexer) try e.ext("tf_dsv41_plain_bf16.gemm", &.{
++        x,
++        try e.weight("L{d}.attn.ix_wp", .{L}, .bf16, &.{ IH, D }),
++        iw,
++        .{ .i = n },
++        .{ .i = IH },
++        .{ .i = D },
++        .{ .i = D },
++        .{ .i = IH },
+     });
+     e.onMain();
+     // x group: wq_a, wkv (+ the compressor's on a KV source)
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index 3a0e97d3..74f2b5df 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -9,7 +9,7 @@ const L2Site = block.Emitter.L2Site;
+ /// l2pf._lin_tensors: every projection's suh and svh, then their trellis words; a float projection's matrix whole.
+ pub fn linSrcs(e: *Emitter, out: *std.ArrayList(L2Src), ws: []const []const u8, ks: []const i64, ns: []const i64) !void {
+     for (ws, ks, ns) |w, k, n| if (e.w.plain(w)) {
+-        try out.append(e.a, .{ .kind = .weight, .name = try e.fmt("{s}.plain", .{w}), .bytes = @intCast(4 * k * n) });
++        try out.append(e.a, .{ .kind = .weight, .name = try e.fmt("{s}.plain", .{w}), .bytes = @intCast(2 * k * n) });
+     } else try out.appendSlice(e.a, &.{
+         .{ .kind = .weight, .name = try e.fmt("{s}.suh", .{w}), .bytes = @intCast(2 * k) },
+         .{ .kind = .weight, .name = try e.fmt("{s}.svh", .{w}), .bytes = @intCast(2 * n) },
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index 38a94c26..5bb990eb 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -206,16 +206,17 @@ pub fn attention(s: *Seg, L: u32) !void {
+     try ropeAt(e, q, H, hd, positions);
+     if (indexer) {
+         try ropeAt(e, qi, IH, ID, positions);
+-        // the head weights: `_plain`'s fp64 sums, cast to bf16 then fp32 by torch
+-        const w64 = try e.buf("L.ix_w64", .{}, .f64, &.{ n, IH });
+-        try e.triton("_plain", .{ n, IH, 1 }, &.{
+-            .{ .name = "X", .arg = x },                                                        .{ .name = "x_rs", .arg = .{ .i = D } },
+-            .{ .name = "W", .arg = try e.weight("L{d}.attn.ix_wp", .{L}, .f32, &.{ IH, D }) }, .{ .name = "w_rs", .arg = .{ .i = D } },
+-            .{ .name = "OUT", .arg = w64 },                                                    .{ .name = "K", .arg = .{ .i = D } },
+-            .{ .name = "N", .arg = .{ .i = IH } },                                             .{ .name = "BK", .arg = .{ .i = 256 } },
+-            .{ .name = "PDL", .arg = .{ .b = false } },                                        .{ .name = "BF16", .arg = .{ .b = false } },
++        // the head weights: cuBLASLt BF16xBF16 -> FP32 directly into L.ix_w
++        try e.ext("tf_dsv41_plain_bf16.gemm_f32", &.{
++            x,
++            try e.weight("L{d}.attn.ix_wp", .{L}, .bf16, &.{ IH, D }),
++            try e.buf("L.ix_w", .{}, .f32, &.{ n, IH }),
++            .{ .i = n },
++            .{ .i = IH },
++            .{ .i = D },
++            .{ .i = D },
++            .{ .i = IH },
+         });
+-        try e.glue("ix_w", &.{ w64, try e.buf("L.ix_w", .{}, .f32, &.{ n, IH }) });
+     }
+     // the CSA2 steps a segment at a time, into the group-major core output
+     const groups: i64 = try e.rankGroups();
+diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
+index c2f31031..f47d7aa7 100644
+--- a/zig/src/families/deepseek_v41/cuda_weights.zig
++++ b/zig/src/families/deepseek_v41/cuda_weights.zig
+@@ -75,12 +75,18 @@ pub const Weights = struct {
+         };
+         try w.finish();
+     }
++    fn isPlainF32(n: named.Named) bool {
++        return n.kind == .f32 and (std.mem.endsWith(u8, n.name, ".plain") or std.mem.endsWith(u8, n.name, ".ix_wp")) and (n.bytes.len & 3) == 0;
++    }
++    fn devLen(n: named.Named) usize {
++        return if (isPlainF32(n)) n.bytes.len / 2 else n.bytes.len;
++    }
+     fn transfer(w: *Weights, d: *const cuda.Driver, items: []const named.Named) !void {
+         var total: usize = 0;
+         for (items, 0..) |n, i| {
+             if (w.map.contains(n.name)) return error.DuplicateWeight;
+             for (items[0..i]) |old| if (std.mem.eql(u8, old.name, n.name)) return error.DuplicateWeight;
+-            total = try std.math.add(usize, total, n.bytes.len);
++            total = try std.math.add(usize, total, devLen(n));
+         }
+         const held = try std.math.add(usize, w.bytes, total);
+         try w.map.ensureUnusedCapacity(w.gpa, @intCast(items.len));
+@@ -101,23 +107,44 @@ pub const Weights = struct {
+         for (items, 0..) |n, i| {
+             var sha: [32]u8 = @splat(0);
+             if (w.digest) std.crypto.hash.sha2.Sha256.hash(n.bytes, &sha, .{});
+-            w.map.putAssumeCapacity(keys[i], .{ .ptr = buf.ptr + offset, .len = n.bytes.len, .kind = n.kind, .sha256 = sha, .shape = n.shape, .rank = n.rank });
+-            offset += n.bytes.len;
++            const dlen = devLen(n);
++            const dkind: named.Kind = if (isPlainF32(n)) .bf16 else n.kind;
++            w.map.putAssumeCapacity(keys[i], .{ .ptr = buf.ptr + offset, .len = dlen, .kind = dkind, .sha256 = sha, .shape = n.shape, .rank = n.rank });
++            offset += dlen;
+         }
+         w.bytes = held;
+         published = true;
+         offset = 0;
+         for (items) |n| {
+-            var from: usize = 0;
+-            while (from < n.bytes.len) {
+-                const len = @min(n.bytes.len - from, @import("host_stage.zig").upload_chunk);
+-                const copy = try w.source.take(d, len);
+-                @memcpy(copy, n.bytes[from..][0..len]);
+-                w.dirty = true;
+-                try w.source.copyTo(buf, offset + from, .{ .d = d, .handle = null });
+-                from += len;
++            if (isPlainF32(n)) {
++                const chunk = std.mem.alignBackward(usize, @import("host_stage.zig").upload_chunk, 4);
++                var from: usize = 0;
++                while (from < n.bytes.len) {
++                    const len = @min(n.bytes.len - from, chunk);
++                    const half = len / 2;
++                    const copy = try w.source.take(d, half);
++                    var j: usize = 0;
++                    while (j < len) : (j += 4) {
++                        copy[j / 2] = n.bytes[from + j + 2];
++                        copy[j / 2 + 1] = n.bytes[from + j + 3];
++                    }
++                    w.dirty = true;
++                    try w.source.copyTo(buf, offset + from / 2, .{ .d = d, .handle = null });
++                    from += len;
++                }
++                offset += n.bytes.len / 2;
++            } else {
++                var from: usize = 0;
++                while (from < n.bytes.len) {
++                    const len = @min(n.bytes.len - from, @import("host_stage.zig").upload_chunk);
++                    const copy = try w.source.take(d, len);
++                    @memcpy(copy, n.bytes[from..][0..len]);
++                    w.dirty = true;
++                    try w.source.copyTo(buf, offset + from, .{ .d = d, .handle = null });
++                    from += len;
++                }
++                offset += n.bytes.len;
+             }
+-            offset += n.bytes.len;
+         }
+     }
+     pub fn get(w: *const Weights, name: []const u8) ?Tensor {
+diff --git a/zig/src/families/deepseek_v41/float_linear.zig b/zig/src/families/deepseek_v41/float_linear.zig
+index 4928115f..99e22680 100644
+--- a/zig/src/families/deepseek_v41/float_linear.zig
++++ b/zig/src/families/deepseek_v41/float_linear.zig
+@@ -9,24 +9,23 @@ const Emitter = block.Emitter;
+ /// The width table's names, under a block, of the projections `names.plainOf` covers.
+ pub const projections = [_][]const u8{ "wq_a", "comp_wkv", "comp_wgate", "ix_wk", "ix_wq_b" };
+ 
+-/// plain_fp64.BK: the K step `_plain` accumulates in, ascending, whatever the row count.
+-const plain_bk: i64 = 256;
+-
+-/// A float projection: `_plain`'s fp64 sums, rounded to fp32 then bf16 in the launch, into `p.y` from column `p.col`.
++/// A float projection: cuBLASLt BF16xBF16 -> FP32 accumulate -> BF16 output into `p.y` from column `p.col`.
+ pub fn plain(e: *Emitter, p: Emitter.Proj) !void {
+     const k: i64 = @intCast(p.k);
+     const n: i64 = @intCast(p.n);
+     const y = p.y.t;
+-    if (y.dt != .bf16 or y.shape.len != 2 or p.x.t.shape.len != 2) return error.Unsupported;
+-    // `_plain` has no output stride of its own: it stores at OUT + row * N + output, so N is `y`'s row stride
++    if (y.dt != .bf16 or p.x.t.dt != .bf16 or y.shape.len != 2 or p.x.t.shape.len != 2) return error.Unsupported;
+     const stride = y.stride[0];
+     const out = try e.view(y.role, .bf16, &.{ e.n, n }, &.{ stride, 1 }, y.offset + 2 * @as(i64, @intCast(p.col)));
+-    try e.triton("_plain", .{ e.n, n, 1 }, &.{
+-        .{ .name = "X", .arg = p.x },                                                 .{ .name = "x_rs", .arg = .{ .i = p.x.t.stride[0] } },
+-        .{ .name = "W", .arg = try e.weight("{s}.plain", .{p.w}, .f32, &.{ n, k }) }, .{ .name = "w_rs", .arg = .{ .i = k } },
+-        .{ .name = "OUT", .arg = out },                                               .{ .name = "K", .arg = .{ .i = k } },
+-        .{ .name = "N", .arg = .{ .i = stride } },                                    .{ .name = "BK", .arg = .{ .i = plain_bk } },
+-        .{ .name = "PDL", .arg = .{ .b = false } },                                   .{ .name = "BF16", .arg = .{ .b = true } },
++    try e.ext("tf_dsv41_plain_bf16.gemm", &.{
++        p.x,
++        try e.weight("{s}.plain", .{p.w}, .bf16, &.{ n, k }),
++        out,
++        .{ .i = e.n },
++        .{ .i = n },
++        .{ .i = k },
++        .{ .i = p.x.t.stride[0] },
++        .{ .i = stride },
+     });
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/kernels.zig b/zig/src/families/deepseek_v41/kernels.zig
+index f858a812..39b8e5f3 100644
+--- a/zig/src/families/deepseek_v41/kernels.zig
++++ b/zig/src/families/deepseek_v41/kernels.zig
+@@ -10,6 +10,7 @@ pub const kv_glue = @import("kernels_kv_glue.zig");
+ pub const replay = @import("kernels_replay.zig");
+ pub const ops = @import("kernels_ops.zig");
+ pub const release = @import("kernels_release.zig");
++pub const plain_blas = @import("plain_blas.zig");
+ /// sampling.cu (its own module, loaded by the keyed sampler)
+ pub const sampling = @import("sampling_kernels.zig");
+ 
+@@ -92,6 +93,7 @@ pub const Kernels = struct {
+     ops: ops.Functions,
+     sms: usize,
+     rel: ?Release = null,
++    plain_blas: ?*plain_blas.PlainBlas = null,
+ 
+     /// Loads every module and resolves every instance the launches can use.
+     pub fn load(ctx: *const cuda.Context) !Kernels {
+@@ -100,6 +102,7 @@ pub const Kernels = struct {
+         const d = ctx.d;
+         var k: Kernels = undefined;
+         k.rel = null;
++        k.plain_blas = null;
+         const list = [_][]const u8{ images.exl3_experts, images.x3ld, images.x3pf, images.x3gm, images.linear, images.x3seg, images.dense3, images.attn, images.topk, images.mhc, images.mhc_pf, images.router_gemv, images.pfdense_k8, images.pfdense_k10, images.pfdense_k12, images.pfdense_k16, images.engram_gate, images.l2pace, images.l2pf, images.x3gm_plan, images.topk_keys, images.pointwise, images.kvsplit, images.glue, images.x3gm3, images.pfglue, images.router_glue, images.kv_glue, images.x3ld_epi, images.topk_b };
+         comptime std.debug.assert(list.len == @typeInfo(@FieldType(Kernels, "mods")).array.len);
+         var loaded: usize = 0;
+@@ -121,6 +124,10 @@ pub const Kernels = struct {
+             lm.cluster = try dense.lin2Cluster(env("TF_DSV41_LIN2_CLUSTER"));
+             break :blk lm;
+         });
++        k.plain_blas = plain_blas.PlainBlas.init(d) catch |e| blk: {
++            std.log.scoped(.dsv41).warn("plain_blas: cuBLASLt unavailable ({t})", .{e});
++            break :blk null;
++        };
+         return k;
+     }
+ 
+@@ -168,6 +175,7 @@ pub const Kernels = struct {
+     }
+ 
+     pub fn deinit(k: *Kernels) void {
++        if (k.plain_blas) |pb| pb.deinit();
+         if (k.rel) |*r| r.unload();
+         if (k.dense.lin2) |*l| l.module.unload();
+         for (&k.mods) |*m| m.unload();
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index 1876201f..e2bab526 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -205,6 +205,16 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_l2pace_v1") and is(func, "paced")) return paced(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_l2pf_v1") and is(func, "segments")) return segments(k.others(s), args, kwargs);
++    if (is(ext, "tf_dsv41_plain_bf16") and (is(func, "gemm") or is(func, "gemm_f32"))) {
++        const pb = k.plain_blas orelse return error.Unsupported;
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "x", "w", "out", "m", "n", "k", "x_rs", "y_rs" } };
++        if (is(func, "gemm_f32")) {
++            try pb.runF32(s, try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.usz(3), try c.usz(4), try c.usz(5), try c.usz(6), try c.usz(7));
++        } else {
++            try pb.run(s, try c.ptr(0), try c.ptr(1), try c.ptr(2), try c.usz(3), try c.usz(4), try c.usz(5), try c.usz(6), try c.usz(7));
++        }
++        return true;
++    }
+     return false; // engram_gate.gate_copy reads host-mapped words a capture cannot relocate: not replayed
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
+new file mode 100644
+index 00000000..93b366e6
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/plain_blas.zig
+@@ -0,0 +1,117 @@
++//! cuBLASLt BF16 Tensor Core GEMM for TF_DSV41_FLOAT_LINEAR `.plain` projections.
++//! Replaces the 1-element-per-CTA FP64 Triton `_plain` kernel with FP32-accumulating BF16 GEMM.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const lt_mod = cuda.cublaslt;
++
++pub const PlainBlas = struct {
++    const capacity = 256;
++    const workspace_bytes: usize = 8 * 1024 * 1024;
++
++    const Key = struct {
++        m: u64,
++        n: u64,
++        k: u64,
++        x_rs: u64,
++        y_rs: u64,
++        out_dt: lt_mod.DataType,
++    };
++
++    const Entry = struct {
++        key: Key,
++        gemm: lt_mod.Gemm,
++    };
++
++    lt: lt_mod.Library,
++    handle: lt_mod.Handle,
++    ws: cuda.DeviceBuffer,
++    entries: [capacity]Entry = undefined,
++    len: usize = 0,
++    next_evict: usize = 0,
++
++    pub fn init(d: *const cuda.Driver) !*PlainBlas {
++        const pb = try std.heap.page_allocator.create(PlainBlas);
++        errdefer std.heap.page_allocator.destroy(pb);
++        pb.lt = try lt_mod.Library.open();
++        errdefer pb.lt.close();
++        pb.handle = try lt_mod.createHandle(&pb.lt);
++        errdefer _ = pb.lt.api.cublasLtDestroy(pb.handle);
++        pb.ws = try cuda.DeviceBuffer.alloc(d, workspace_bytes);
++        errdefer pb.ws.free();
++        pb.len = 0;
++        pb.next_evict = 0;
++        // Tiny warmup on scratch inside ws so cuBLASLt initializes its context before any graph capture.
++        if (lt_mod.Gemm.init(&pb.lt, pb.handle, .{
++            .ta = .t,
++            .tb = .n,
++            .m = 16,
++            .n = 16,
++            .k = 16,
++            .a = .bf16,
++            .b = .bf16,
++            .c = .bf16,
++            .lda = 16,
++            .ldb = 16,
++            .ldc = 16,
++        }, workspace_bytes - 4096)) |warm_val| {
++            var warm = warm_val;
++            defer warm.deinit();
++            warm.run(1.0, pb.ws.ptr, pb.ws.ptr + 1024, 0.0, pb.ws.ptr + 2048, pb.ws.ptr + 4096, workspace_bytes - 4096, null) catch {};
++            d.synchronize() catch {};
++        } else |_| {}
++        std.log.scoped(.dsv41).info("plain_blas: cuBLASLt BF16 Tensor Core GEMM enabled ({d} MiB workspace)", .{workspace_bytes >> 20});
++        return pb;
++    }
++
++    pub fn deinit(pb: *PlainBlas) void {
++        for (pb.entries[0..pb.len]) |*e| e.gemm.deinit();
++        pb.ws.free();
++        _ = pb.lt.api.cublasLtDestroy(pb.handle);
++        pb.lt.close();
++        std.heap.page_allocator.destroy(pb);
++    }
++
++    /// Row-major OUT[m, n] (stride y_rs) = X[m, k] (stride x_rs) @ W[n, k]^T (stride k), BF16 inputs, FP32 accumulate.
++    pub fn run(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64) !void {
++        return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .bf16);
++    }
++
++    pub fn runF32(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64) !void {
++        return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .f32);
++    }
++
++    fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType) !void {
++        const key: Key = .{ .m = m, .n = n, .k = k, .x_rs = x_rs, .y_rs = y_rs, .out_dt = out_dt };
++        for (pb.entries[0..pb.len]) |*e| {
++            if (std.meta.eql(e.key, key)) {
++                return e.gemm.run(1.0, w, x, 0.0, out, pb.ws.ptr, pb.ws.len, stream.handle);
++            }
++        }
++        const gemm = try lt_mod.Gemm.init(&pb.lt, pb.handle, .{
++            .ta = .t,
++            .tb = .n,
++            .m = n,
++            .n = m,
++            .k = k,
++            .a = .bf16,
++            .b = .bf16,
++            .c = out_dt,
++            .lda = k,
++            .ldb = x_rs,
++            .ldc = y_rs,
++        }, pb.ws.len);
++        const slot = if (pb.len < capacity) blk: {
++            const idx = pb.len;
++            pb.len += 1;
++            break :blk idx;
++        } else blk: {
++            const idx = pb.next_evict;
++            pb.entries[idx].gemm.deinit();
++            pb.next_evict = (pb.next_evict + 1) % capacity;
++            break :blk idx;
++        };
++        pb.entries[slot] = .{ .key = key, .gemm = gemm };
++        return pb.entries[slot].gemm.run(1.0, w, x, 0.0, out, pb.ws.ptr, pb.ws.len, stream.handle);
++    }
++};
+-- 
+2.43.0
+

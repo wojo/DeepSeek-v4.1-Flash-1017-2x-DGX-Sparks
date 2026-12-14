@@ -1,0 +1,190 @@
+diff --git a/zig/src/families/deepseek_v41/draft/calib.zig b/zig/src/families/deepseek_v41/draft/calib.zig
+index cc2d1fd7..84b9d8b9 100644
+--- a/zig/src/families/deepseek_v41/draft/calib.zig
++++ b/zig/src/families/deepseek_v41/draft/calib.zig
+@@ -72,15 +72,22 @@ pub const Calibration = struct {
+     pub fn recordWithMargin(c: *Calibration, probs: []const f64, margins: []const f64, keep: usize) void {
+         for (probs[0..@min(probs.len, c.kept.len)], 0..) |p, j| {
+             if (j >= keep) break;
+-            const hit: f64 = if (j + 1 < keep) 1.0 else 0.0;
+-            const base_pred = c.q(j, p);
+-            c.kept[j] = c.kept[j] * decay + hit;
+-            c.prob[j] = c.prob[j] * decay + @max(p, 0.0);
+-            if (c.margin_on and j < margins.len and margins[j] >= 0.0) {
+-                const b = marginBin(margins[j]);
+-                c.m_kept[b] = c.m_kept[b] * decay + hit;
+-                c.m_pred[b] = c.m_pred[b] * decay + base_pred;
+-            }
++            const m: f64 = if (j < margins.len) margins[j] else -1.0;
++            c.recordAt(j, p, m, j + 1 < keep);
++        }
++    }
++
++    /// Record a single verified or counterfactual observation at draft position `j` (with optional margin `m >= 0`).
++    pub fn recordAt(c: *Calibration, j: usize, p: f64, m: f64, kept: bool) void {
++        if (j >= c.kept.len) return;
++        const hit: f64 = if (kept) 1.0 else 0.0;
++        const base_pred = c.q(j, p);
++        c.kept[j] = c.kept[j] * decay + hit;
++        c.prob[j] = c.prob[j] * decay + @max(p, 0.0);
++        if (c.margin_on and m >= 0.0) {
++            const b = marginBin(m);
++            c.m_kept[b] = c.m_kept[b] * decay + hit;
++            c.m_pred[b] = c.m_pred[b] * decay + base_pred;
+         }
+     }
+ };
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 2f71489c..99cfce91 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -82,7 +82,7 @@ pub const Ring = struct {
+     }
+ };
+ 
+-const First = struct { token: u32, p: f64, m: f64 = -1.0 };
++const First = struct { pos: usize = 0, token: u32, p: f64, m: f64 = -1.0 };
+ 
+ pub const Slot = struct {
+     rounds: Ring = .{},
+@@ -203,6 +203,10 @@ pub const Depth = struct {
+     }
+ 
+     pub fn chooseForMargin(d: *Depth, slot: u32, conf: []const f64, margins: []const f64, most: usize, alone: bool, first: ?u32, is_sampled: bool) !usize {
++        return d.chooseForTokens(slot, conf, margins, &.{}, most, alone, first, is_sampled);
++    }
++
++    pub fn chooseForTokens(d: *Depth, slot: u32, conf: []const f64, margins: []const f64, tokens: []const u32, most: usize, alone: bool, first: ?u32, is_sampled: bool) !usize {
+         const top = @min(@min(most, conf.len), d.set.cap);
+         const st = try d.state(slot);
+         st.first = null;
+@@ -226,7 +230,12 @@ pub const Depth = struct {
+             const r = try d.rate(slot);
+             k = @max(lo, @min(bestK(qs[0..top], d.costs.verify, r, lo).k, top));
+             st.q1 = qs[0];
+-            if (k == 0) st.first = .{ .token = first.?, .p = conf[0], .m = if (is_sampled and margins.len > 0) margins[0] else -1.0 };
++            if (k < top) {
++                const next_tok: ?u32 = if (k < tokens.len) tokens[k] else if (k == 0) first else null;
++                if (next_tok) |tok| {
++                    st.first = .{ .pos = k, .token = tok, .p = conf[k], .m = if (is_sampled and k < margins.len) margins[k] else -1.0 };
++                }
++            }
+         }
+         st.useWithMargin(conf[0..k], if (is_sampled) margins else &.{});
+         st.drafted = true;
+@@ -354,7 +363,7 @@ pub const Depth = struct {
+         return st.rounds.sums().tokens / @as(f64, @floatFromInt(st.rounds.len));
+     }
+ 
+-    pub const Ask = struct { slot: u32, conf: []const f64, margin: []const f64 = &.{}, most: usize, first: ?u32 = null, position: u64 = std.math.maxInt(u64), sampled: bool = false };
++    pub const Ask = struct { slot: u32, conf: []const f64, margin: []const f64 = &.{}, tokens: []const u32 = &.{}, most: usize, first: ?u32 = null, position: u64 = std.math.maxInt(u64), sampled: bool = false };
+ 
+     fn eligible(d: *Depth, a: Ask) !bool {
+         const st = try d.state(a.slot);
+@@ -414,7 +423,7 @@ pub const Depth = struct {
+         d.close();
+         const alone = (alone_in orelse (asks.len == 1 and other_windows == 0)) and asks.len == 1 and other_windows == 0;
+         if (d.set.joint == 0 or d.set.mode == .static or alone or asks.len + other_windows <= 1) {
+-            for (asks, ks) |a, *k| k.* = try d.chooseForMargin(a.slot, a.conf, a.margin, a.most, alone, a.first, a.sampled);
++            for (asks, ks) |a, *k| k.* = try d.chooseForTokens(a.slot, a.conf, a.margin, a.tokens, a.most, alone, a.first, a.sampled);
+             // Exact-row single windows have no paid padding to spend.
+             return;
+         }
+@@ -459,10 +468,13 @@ pub const Depth = struct {
+             const st = try d.state(a.slot);
+             st.useWithMargin(a.conf[0..k], if (a.sampled) a.margin else &.{});
+             st.drafted = t > 0;
+-            if (k == 0 and t > 0) {
+-                st.first = .{ .token = a.first.?, .p = a.conf[0], .m = if (a.sampled and a.margin.len > 0) a.margin[0] else -1.0 };
+-                zero += 1;
++            if (k < t) {
++                const next_tok: ?u32 = if (k < a.tokens.len) a.tokens[k] else if (k == 0) a.first else null;
++                if (next_tok) |tok| {
++                    st.first = .{ .pos = k, .token = tok, .p = a.conf[k], .m = if (a.sampled and k < a.margin.len) a.margin[k] else -1.0 };
++                }
+             }
++            if (k == 0 and t > 0) zero += 1;
+             rows += 1 + k;
+             drafts += k;
+         }
+@@ -520,8 +532,11 @@ pub const Depth = struct {
+             const used_m = st.used_margin[0..ul];
+             d.calFor(st.sampled).recordWithMargin(used, used_m, keep);
+             d.stats.rounds += 1;
+-            if (st.first == null) d.stats.add(st.q1, used.len, keep, if (used.len > 0) keep > 1 else null);
++            if (st.first == null or st.first.?.pos > 0) d.stats.add(st.q1, used.len, keep, if (used.len > 0) keep > 1 else null);
++        } else {
++            st.first = null; // bypassed or undrafted round: no counterfactual observation
+         }
++        if (tokens != null) st.first = null; // tree rounds: keep counterfactual strictly on plain main chains
+         var ms = d.costs.windowMs(@intCast(rows)) + (if (st.drafted) d.costs.draft else 0.0);
+         if (st.ms) |m| ms = m;
+         st.rounds.push(.{ .tokens = got, .ms = ms });
+@@ -532,17 +547,19 @@ pub const Depth = struct {
+         st.keep = keep;
+     }
+ 
+-    /// After record: the token the window chose after its last kept row teaches a zero-depth round's first draft.
++    /// After record: on an exact full-prefix accept (rows == keep == k + 1), the target bonus teaches omitted draft k.
+     pub fn bonus(d: *Depth, slot: u32, token: u32) void {
+         if (slot >= d.slots.items.len) return;
+         const st = &(d.slots.items[slot] orelse return);
+         const f = st.first orelse return;
+         st.first = null;
+-        if (st.rows != 1 or st.keep != 1) return;
++        if (st.rows != f.pos + 1 or st.keep != f.pos + 1) return;
+         const kept = token == f.token;
+-        d.calFor(st.sampled).recordWithMargin(&.{f.p}, &.{f.m}, if (kept) 2 else 1);
+-        d.stats.zero += 1;
+-        d.stats.add(st.q1, 0, 1, kept);
++        d.calFor(st.sampled).recordAt(f.pos, f.p, f.m, kept);
++        if (f.pos == 0) {
++            d.stats.zero += 1;
++            d.stats.add(st.q1, 0, 1, kept);
++        }
+     }
+ };
+ 
+@@ -621,3 +638,28 @@ test "sampled_cal isolates T=0 and T>0 calibration while preserving single-bucke
+     try std.testing.expect(single.sampled_cal == null);
+     try std.testing.expectEqual(single.calForConst(false), single.calForConst(true));
+ }
++
++test "generalized bonus counterfactual teaches omitted pos k>=1 only on full-prefix accept" {
++    const gpa = std.testing.allocator;
++    var verify: [16]f64 = undefined;
++    for (&verify, 0..) |*v, r| v.* = 24.5 + 5.0 * @as(f64, @floatFromInt(r));
++    var d = try Depth.init(gpa, .{ .verify = &verify, .draft = 4.1, .slot = 1.0 }, 5, .{ .sampled_cal = true });
++    defer d.deinit();
++    const toks = [_]u32{ 10, 20, 30, 40, 50 };
++    const conf = [_]f64{ 0.90, 0.10, 0.05, 0.05, 0.05 };
++    const marg = [_]f64{ 3.0, 0.8, 0.2, 0.2, 0.2 };
++    // Choose k=1: draft 0 verified, draft 1 omitted -> snapshot pos=1 token=20
++    const k = try d.chooseForTokens(0, &conf, &marg, &toks, 5, true, toks[0], true);
++    try std.testing.expectEqual(@as(usize, 1), k);
++    // Full-prefix accept (rows=2, keep=2): bonus == 20 teaches pos=1 as hit!
++    try d.record(0, 2, 2, null);
++    d.bonus(0, 20);
++    try std.testing.expect(d.calForConst(true).kept[1] == 1.0);
++    try std.testing.expect(d.calForConst(true).prob[1] == 0.10);
++    // Partial accept (rows=2, keep=1): bonus must NOT teach pos=1!
++    _ = try d.chooseForTokens(0, &conf, &marg, &toks, 5, true, toks[0], true);
++    try d.record(0, 2, 1, null);
++    d.bonus(0, 999);
++    try std.testing.expect(d.calForConst(true).kept[1] == 1.0);
++    try std.testing.expect(d.calForConst(true).prob[1] == 0.10);
++}
+diff --git a/zig/src/families/deepseek_v41/draft/policy.zig b/zig/src/families/deepseek_v41/draft/policy.zig
+index c5cabde6..b0e0ad7e 100644
+--- a/zig/src/families/deepseek_v41/draft/policy.zig
++++ b/zig/src/families/deepseek_v41/draft/policy.zig
+@@ -89,7 +89,8 @@ pub const Policy = struct {
+             const main = @min(st.?.n, w.rows - 1);
+             const conf = try arena.dupe(f64, st.?.conf[0..main]);
+             const margin = try arena.dupe(f64, st.?.margin[0..main]);
+-            try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .margin = margin, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
++            const toks = try arena.dupe(u32, st.?.held[0..main]);
++            try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .margin = margin, .tokens = toks, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
+             try at.append(arena, i);
+         }
+         if ((p.depth.set.plain_streams > 0 and windows.len >= p.depth.set.plain_streams) or p.depth.shouldBypass(windows.len)) {

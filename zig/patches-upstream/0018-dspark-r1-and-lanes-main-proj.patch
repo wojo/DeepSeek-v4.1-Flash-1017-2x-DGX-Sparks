@@ -1,0 +1,238 @@
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index b96722fd..7c733714 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -230,7 +230,7 @@ pub fn moe(e: *E, L: u32) !void {
+     const y = try e.buf("{s}.y", .{sc}, .f32, &.{ rows * slots, D });
+     // after a prune, kit_weights' fp16 rounding (a pointwise op the forward runs) gives new weights
+     const cw = if (!fold) try e.buf("L.wts16", .{}, .f32, &.{ n, slots }) else wts;
+-    const out = try e.buf("L.moe", .{}, if (e.o.r1 and backbone) .bf16 else .f32, &.{ n, D });
++    const out = try e.buf("L.moe", .{}, if (e.o.r1) .bf16 else .f32, &.{ n, D });
+     const limit: Arg = .{ .f = E.dec(e.cfg.swiglu_limit) };
+     if (e.o.x3ld_epi) {
+         // TF_DSV41_X3LD_EPI: the same x3ld work with the epilogues in its tail behind a last-arrival ticket; same bits
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index 99ee252c..fa4dce5a 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -84,7 +84,7 @@ const Ds = struct {
+         try d.e.normStore(kv, try d.e.weight("L{d}.attn.kv_norm", .{L}, .f32, &.{d.cfg().head_dim}), r[0], r[1], if (rows) try d.i64s(d.st.positions(), &.{d.e.n}) else try d.e.buf("w.ds.pos", .{}, .i32, &.{1}), if (rows) try d.i64s(d.st.writeRows(), &.{d.e.n}) else .none, ringRows(d.cfg()), rows);
+     }
+ 
+-    /// main_proj: upstream rot_in + linear with split K (its workspace "L.ds.z"), [n, 3 D] -> [n, D].
++    /// main_proj: dense3 lanes when R1 & K2/geometry eligible (zero persistent RAM via FORMS_INPLACE), else strips.
+     fn mainProj(d: *Ds, x: Arg, y: Arg) !void {
+         const e = d.e;
+         const w = "dspark.main_proj";
+@@ -92,9 +92,13 @@ const Ds = struct {
+         const K: i64 = @as(i64, @intCast(d.cfg().dspark_targets.items().len)) * D;
+         if (e.o.format == .release_fp8) return @import("release_dense.zig").upstream(e, w, x, K, D, y);
+         const k2: i64 = try e.w.k2(w);
++        const pl = dense.plan(@intCast(K), @intCast(D));
++        const per_warp = @divTrunc(@divExact(K, 16), @as(i64, @intCast(pl[0] * pl[1])));
++        if (e.o.r1 and k2 >= 4 and k2 <= 12 and @rem(k2, 2) == 0 and @rem(per_warp, 2) == 0) {
++            return e.fused("mp", &.{.{ .w = w, .x = x, .y = y, .k = @intCast(K), .n = @intCast(D) }});
++        }
+         const xh = try e.buf("L.{s}.xh", .{w}, .f16, &.{ e.n, K });
+         try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, try e.weight("{s}.suh", .{w}, .f16, &.{K}), xh });
+-        const pl = dense.plan(@intCast(K), @intCast(D));
+         const st = dense.strides(@intCast(K), @intCast(k2));
+         const sk: i64 = @intCast(pl[0]);
+         try e.ext("tensorfold_exl3_linear_v4.linear", &.{
+@@ -152,9 +156,10 @@ const Ds = struct {
+         };
+     }
+ 
+-    /// A boundary on the Triton mHC path: `_site` over the exchanged partials `recv`, then `_finish_k`.
++    /// A boundary: native out-of-place mhc_cuda + deferred coef on R1 (n <= 16), else Triton `_site` + `_finish_k`.
+     fn site(d: *Ds, L: u32, which: []const u8, recv: []const u8) !void {
+         const e = d.e;
++        if (e.o.r1 and e.n <= wide.cuda_rows) return moe.mhc(e, L, which, .boundary);
+         // MHC_DEFER: block 0's site may have left its coefficients on the deferred stream; this boundary reads them
+         moe.awaitCoefs(e);
+         // TF_DSV41_MHC_PFDEC: mhc_pf in place (a CTA reads only what it writes) + coef_kernel (block_wide.zig)
+@@ -223,32 +228,38 @@ const Ds = struct {
+         });
+         const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, cf.q_lora });
+         const kvn = try e.buf("L.kvn", .{}, .bf16, &.{ n, hd });
+-        try d.rms(qa, try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{cf.q_lora}), qn, cf.q_lora);
++        const qnorm: ?E.Norm = if (e.o.r1) .{ .w = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{cf.q_lora}), .eps = E.dec(cf.eps) } else null;
++        if (!e.o.r1) try d.rms(qa, try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{cf.q_lora}), qn, cf.q_lora);
+         if (!e.kvNormStoreOn()) try d.rms(kv, try e.weight("L{d}.attn.kv_norm", .{L}, .f32, &.{hd}), kvn, hd);
+         const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
+-        try e.fused("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = qn, .y = q, .k = cf.q_lora, .n = @intCast(H * hd) }});
+-        // table.apply(q.to(fp32)): the cast is torch's (glue), the rotation copies into bf16
+-        const qf = try e.buf("L.qf", .{}, .f32, &.{ n, H, hd });
+-        try e.glue("widen", &.{ q, qf });
+-        const qr = try e.buf("L.qr", .{}, .bf16, &.{ n, H, hd });
+-        try e.triton("_rope", .{ n, @divExact(H, 4), 1 }, &.{
+-            .{ .name = "X", .arg = qf },                                    .{ .name = "x_rs", .arg = .{ .i = H * hd } },
+-            .{ .name = "x_hs", .arg = .{ .i = hd } },                       .{ .name = "OUT", .arg = qr },
+-            .{ .name = "o_rs", .arg = .{ .i = H * hd } },                   .{ .name = "o_hs", .arg = .{ .i = hd } },
+-            .{ .name = "CS", .arg = try e.ropeTable() },                    .{ .name = "cs_rs", .arg = .{ .i = 64 } },
+-            .{ .name = "POS", .arg = try d.i64s(d.st.positions(), &.{n}) }, .{ .name = "H", .arg = .{ .i = H } },
+-            .{ .name = "NOPE", .arg = .{ .i = hd - 64 } },                  .{ .name = "NB", .arg = .{ .i = 64 } },
+-            .{ .name = "HALF", .arg = .{ .i = 32 } },                       .{ .name = "BH", .arg = .{ .i = 4 } },
+-            .{ .name = "INV", .arg = .{ .b = false } },                     .{ .name = "COPY", .arg = .{ .b = true } },
+-            .{ .name = "PDL", .arg = .{ .b = false } },
+-        });
++        try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = if (e.o.r1) qa else qn, .y = q, .k = cf.q_lora, .n = @intCast(H * hd) }}, qnorm);
++        const q_in: Arg = if (e.o.r1)
++            try e.view(q.t.role, .bf16, &.{ n, H, hd }, &.{ H * hd, hd, 1 }, 0)
++        else blk: {
++            // table.apply(q.to(fp32)): the cast is torch's (glue), the rotation copies into bf16
++            const qf = try e.buf("L.qf", .{}, .f32, &.{ n, H, hd });
++            try e.glue("widen", &.{ q, qf });
++            const qr = try e.buf("L.qr", .{}, .bf16, &.{ n, H, hd });
++            try e.triton("_rope", .{ n, @divExact(H, 4), 1 }, &.{
++                .{ .name = "X", .arg = qf },                                    .{ .name = "x_rs", .arg = .{ .i = H * hd } },
++                .{ .name = "x_hs", .arg = .{ .i = hd } },                       .{ .name = "OUT", .arg = qr },
++                .{ .name = "o_rs", .arg = .{ .i = H * hd } },                   .{ .name = "o_hs", .arg = .{ .i = hd } },
++                .{ .name = "CS", .arg = try e.ropeTable() },                    .{ .name = "cs_rs", .arg = .{ .i = 64 } },
++                .{ .name = "POS", .arg = try d.i64s(d.st.positions(), &.{n}) }, .{ .name = "H", .arg = .{ .i = H } },
++                .{ .name = "NOPE", .arg = .{ .i = hd - 64 } },                  .{ .name = "NB", .arg = .{ .i = 64 } },
++                .{ .name = "HALF", .arg = .{ .i = 32 } },                       .{ .name = "BH", .arg = .{ .i = 4 } },
++                .{ .name = "INV", .arg = .{ .b = false } },                     .{ .name = "COPY", .arg = .{ .b = true } },
++                .{ .name = "PDL", .arg = .{ .b = false } },
++            });
++            break :blk qr;
++        };
+         if (e.kvNormStoreOn()) try d.normStore(kv, L, true) else try d.store(kvn, L, true);
+         const r = try d.ring(L, false);
+         const W: i64 = cf.window;
+         const rows_scr = n * 5 * dk.ops.attn.scratchHeads(H);
+         const o = try e.buf("L.o", .{}, .bf16, &.{ n, H, hd });
+         try e.ext("tf_dsv41_attn_cuda_v1.attn", &.{
+-            qr,                                                       r[0],
++            q_in,                                                     r[0],
+             r[1],                                                     try d.i32s(d.st.tokens(), &.{ n, W }, &.{ W, 1 }),
+             try d.i32s(d.st.counts(), &.{n}, &.{1}),                  r[0],
+             r[1],                                                     try d.i32s(d.st.lo(), &.{n}, &.{1}),
+@@ -261,9 +272,9 @@ const Ds = struct {
+             .{ .i = 0 },                                              .{ .i = 0 },
+             .{ .i = 4 },
+         });
+-        // `r1`: the split kernel's CTAs a chunk; q arrives rotated (no ATTN_ROPE fold)
+-        if (e.o.r1) try d.appendArgs(&.{ .{ .i = E.draftAttnSplit(n) }, .{ .i = 0 } }) else if (e.o.r1_sig) try d.appendArgs(&.{ .{ .i = 0 }, .{ .i = 0 } });
+-        // o: wo_a's groups over the heads' columns, then wo_b (this rank's fp32 partial)
++        // `r1`: split kernel + fused ATTN_ROPE on q (eliminates widen + Triton _rope)
++        if (e.o.r1) try d.appendArgs(&.{ .{ .i = E.draftAttnSplit(n) }, .{ .i = 1 } }) else if (e.o.r1_sig) try d.appendArgs(&.{ .{ .i = 0 }, .{ .i = 0 } });
++        // o: wo_a's groups over the heads' columns, then wo_b (bf16 partial under r1, else fp32)
+         const g: usize = try e.rankGroups();
+         const gk: i64 = @divExact(H * hd, @as(i64, @intCast(g)));
+         const oa = try e.buf("L.oa", .{}, .bf16, &.{ n, @as(i64, @intCast(g)) * cf.o_lora });
+@@ -277,7 +288,7 @@ const Ds = struct {
+             .n = cf.o_lora,
+         };
+         try e.fused("o", po[0..g]);
+-        try e.fused("wo_b", &.{.{ .w = try e.fmt("L{d}.attn.wo_b", .{L}), .x = oa, .y = try e.buf("L.part", .{}, .f32, &.{ n, D }), .k = g * cf.o_lora, .n = @intCast(D) }});
++        try e.fused("wo_b", &.{.{ .w = try e.fmt("L{d}.attn.wo_b", .{L}), .x = oa, .y = try e.buf("L.part", .{}, if (e.o.r1) .bf16 else .f32, &.{ n, D }), .k = g * cf.o_lora, .n = @intCast(D) }});
+     }
+ 
+     /// The final norm with DSpark's weight (mhc_cuda final), its hidden left in "L.mhc.c" for the confidence head.
+@@ -332,10 +343,16 @@ const Ds = struct {
+             e.layer_ratio = 0;
+             if (i == 0) try moe.mhc(e, L, "hc_attn", .site1) else try d.site(L, "hc_attn", "moe");
+             try d.attention(L);
+-            try e.glue("exchange_f32", &.{ try e.buf("L.part", .{}, .f32, &.{ n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, n, D }) });
++            if (e.o.r1)
++                try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, n, D }) })
++            else
++                try e.glue("exchange_f32", &.{ try e.buf("L.part", .{}, .f32, &.{ n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, n, D }) });
+             try d.site(L, "hc_ffn", "attn");
+             try moe.moe(e, L);
+-            try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) });
++            if (e.o.r1 and e.o.format != .release_fp8)
++                try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) })
++            else
++                try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) });
+         }
+         try d.final();
+         const V: i64 = (try @import("partition.zig").share(d.cfg().vocab, e.o.rank, e.o.world)).len;
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu_device.zig b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+index fc0134a8..5162a22f 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+@@ -170,6 +170,10 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         try comm.allGather(rows, recv, n * D, .bf16, s);
+         return k.embedSum(recv, Wd, n, D, try r.tensorAddr(c.args[0].arg.t));
+     }
++    if (std.mem.eql(u8, step, "exchange")) {
++        const part = c.args[0].arg.t;
++        return comm.allGather(try r.tensorAddr(part), try r.tensorAddr(c.args[1].arg.t), numel(part), .bf16, s);
++    }
+     if (std.mem.eql(u8, step, "exchange_f32")) {
+         const part = c.args[0].arg.t;
+         const n = numel(part);
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index b212d7bf..b7197a24 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -469,6 +469,10 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         try comm.allGather(rws, recv, n * D, .bf16, s);
+         return k.embedSum(recv, Wd, n, D, try r.tensorAddr(c.args[0].arg.t));
+     }
++    if (std.mem.eql(u8, step, "exchange")) {
++        const part = c.args[0].arg.t;
++        return comm.allGather(try r.tensorAddr(part), try r.tensorAddr(c.args[1].arg.t), numel(part), .bf16, s);
++    }
+     if (std.mem.eql(u8, step, "exchange_f32")) {
+         const part = c.args[0].arg.t;
+         const n = numel(part);
+diff --git a/zig/src/families/deepseek_v41/forms.zig b/zig/src/families/deepseek_v41/forms.zig
+index 9f1e95e6..c17bbd98 100644
+--- a/zig/src/families/deepseek_v41/forms.zig
++++ b/zig/src/families/deepseek_v41/forms.zig
+@@ -106,8 +106,52 @@ fn buildArena(a: std.mem.Allocator, s: *const Source, role: []const u8) !?[]cons
+     return null;
+ }
+ 
++// Bounded strip-by-strip dense form conversion (2x weight peak instead of 3-4x) directly into a gpa-owned buffer.
++fn buildDenseDirect(gpa: std.mem.Allocator, s: *const Source, role: []const u8) !?[]const u8 {
++    if (!std.mem.startsWith(u8, role, "s.")) return null;
++    const lanes = std.mem.endsWith(u8, role, ".lanes");
++    if (!lanes and !std.mem.endsWith(u8, role, ".T")) return null;
++    const w = role[2 .. role.len - (if (lanes) ".lanes".len else ".T".len)];
++    var name_buf: [256]u8 = undefined;
++    const tr_name = try std.fmt.bufPrint(&name_buf, "{s}.trellis", .{w});
++    const tr = try s.download(gpa, tr_name);
++    defer gpa.free(tr);
++    const g = try s.trellis(w);
++    const kt = g[0];
++    const nt = g[1];
++    const words = g[2];
++    if (kt == 0 or nt == 0 or nt % 8 != 0 or words == 0 or words % 2 != 0) return error.BadTrellis;
++    const run = 8 * words * 2;
++    const strip_bytes = kt * run;
++    const blocks = nt / 8;
++    if (blocks == 0 or tr.len != blocks * strip_bytes) return error.BadTrellis;
++    const out = try gpa.alloc(u8, tr.len);
++    errdefer gpa.free(out);
++    if (!lanes) {
++        for (0..blocks) |nb| {
++            for (0..kt) |k| {
++                @memcpy(out[(nb * kt + k) * run ..][0..run], tr[(k * nt + nb * 8) * words * 2 ..][0..run]);
++            }
++        }
++        return out;
++    }
++    const k2 = words / 8;
++    const tmp_strip = try gpa.alignedAlloc(u8, .@"16", strip_bytes);
++    defer gpa.free(tmp_strip);
++    for (0..blocks) |nb| {
++        for (0..kt) |k| {
++            @memcpy(tmp_strip[k * run ..][0..run], tr[(k * nt + nb * 8) * words * 2 ..][0..run]);
++        }
++        const lane_strip = try prepare.lanes(gpa, tmp_strip, kt, k2);
++        defer gpa.free(lane_strip);
++        @memcpy(out[nb * strip_bytes ..][0..strip_bytes], lane_strip);
++    }
++    return out;
++}
++
+ // Intermediates belong to this temporary arena. The caller receives exactly one independently owned result.
+ pub fn build(gpa: std.mem.Allocator, s: *const Source, role: []const u8) !?[]const u8 {
++    if (try buildDenseDirect(gpa, s, role)) |direct| return direct;
+     var arena = std.heap.ArenaAllocator.init(gpa);
+     defer arena.deinit();
+     const result = (try buildArena(arena.allocator(), s, role)) orelse return null;

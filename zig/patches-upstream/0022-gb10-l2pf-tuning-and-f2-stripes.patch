@@ -1,0 +1,171 @@
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index d0840074..861f796a 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -71,6 +71,9 @@ pub const Options = struct {
+     l2pf_chunk: i64 = 32768,
+     l2pf_pace_gbps: f64 = 150,
+     l2pf_pace_ctas: i64 = 2,
++    l2pf_site_mask: u8 = 7,
++    l2pf_o_no_ix: bool = false,
++    l2pf_f2: bool = false,
+     sms: i64 = 188,
+     /// TF_DSV41_EXPERT_TOPP (lossy). null: no pruning; the router's tail rounds kit weights and groups experts itself
+     expert_topp: ?f64 = null,
+@@ -429,7 +432,7 @@ pub const Emitter = struct {
+     // L2 prefetch (TF_DSV41_L2PF): table rows filled by l2pf.zig at boot, issued on the runner's side stream ------
+ 
+     /// What a site prefetches, in read order: a weight, a projection's trellis words, or an expert entry's trellis.
+-    pub const L2Src = struct { kind: enum { weight, words, expert }, name: []const u8, index: u32 = 0, bytes: u64 };
++    pub const L2Src = struct { kind: enum { weight, words, expert }, name: []const u8, index: u32 = 0, offset: u64 = 0, bytes: u64 };
+     pub const L2Site = enum { o, f, x };
+ 
+     pub const linSrcs = block_prefetch.linSrcs;
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index 74f2b5df..b3edc531 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -43,11 +43,27 @@ pub fn l2pfSources(e: *Emitter, L: u32, site: L2Site) ![]const L2Src {
+             const sh = try e.fmt("L{d}.moe.shared.0.w1", .{L});
+             const k2: u64 = try e.w.k2(sh);
+             const shared: u64 = @as(u64, @intCast(@divExact(D, 16) * @divExact(I, 16))) * 8 * k2 * 2;
+-            try out.appendSlice(e.a, &.{
+-                .{ .kind = .weight, .name = try e.fmt("L{d}.moe.gate", .{L}), .bytes = @as(u64, ex.count) * @as(u64, @intCast(D)) * 2 },
+-                .{ .kind = .expert, .name = try e.fmt("s.L{d}.ex.tp_g", .{L}), .index = ex.count, .bytes = shared },
+-                .{ .kind = .expert, .name = try e.fmt("s.L{d}.ex.tp_u", .{L}), .index = ex.count, .bytes = shared },
+-            });
++            const gate_bytes: u64 = @as(u64, ex.count) * @as(u64, @intCast(D)) * 2;
++            const tp_g = try e.fmt("s.L{d}.ex.tp_g", .{L});
++            const tp_u = try e.fmt("s.L{d}.ex.tp_u", .{L});
++            try out.append(e.a, .{ .kind = .weight, .name = try e.fmt("L{d}.moe.gate", .{L}), .bytes = gate_bytes });
++            const kt: u64 = @intCast(@divExact(D, 16));
++            const rem: u64 = if (e.o.l2pf_budget > gate_bytes) e.o.l2pf_budget - gate_bytes else 0;
++            const stripe_bytes: u64 = shared / 16;
++            const head_bytes: u64 = @min(stripe_bytes, (rem / 32) / 16 * 16);
++            if (e.o.l2pf_f2 and kt % 16 == 0 and shared % 16 == 0 and head_bytes >= 16) {
++                // F2: K-major interleaved early stripe heads matching x3ld_epi GU (SK=4, W=4 -> 16 K-stripes)
++                for (0..16) |si| {
++                    const off: u64 = @as(u64, @intCast(si)) * stripe_bytes;
++                    try out.append(e.a, .{ .kind = .expert, .name = tp_g, .index = ex.count, .offset = off, .bytes = head_bytes });
++                    try out.append(e.a, .{ .kind = .expert, .name = tp_u, .index = ex.count, .offset = off, .bytes = head_bytes });
++                }
++            } else {
++                try out.appendSlice(e.a, &.{
++                    .{ .kind = .expert, .name = tp_g, .index = ex.count, .bytes = shared },
++                    .{ .kind = .expert, .name = tp_u, .index = ex.count, .bytes = shared },
++                });
++            }
+         },
+         .x => {
+             const xg = try e.xGroup(L);
+@@ -82,6 +98,8 @@ pub fn take(e: *const Emitter, sizes: []const u64) i64 {
+ /// Site "o" (after wq_b): wo_a's groups, then wo_b; l2pf segments.
+ pub fn prefetchO(e: *Emitter, L: u32) !void {
+     if (e.o.format == .release_fp8) return; // no trellis words to prefetch: the release path runs without L2PF
++    if ((e.o.l2pf_site_mask & 1) == 0) return;
++    if (e.o.l2pf_o_no_ix and (e.cfg.mode(L) == .full or e.cfg.mode(L) == .reindex)) return;
+     const sizes = try e.srcSizes(try e.l2pfSources(L, .o));
+     var total: u64 = 0;
+     var left = e.o.l2pf_budget;
+@@ -91,13 +109,15 @@ pub fn prefetchO(e: *Emitter, L: u32) !void {
+         total += n;
+         left -= n;
+     }
++    const rows = e.take(sizes);
++    if (rows == 0 or total == 0) return;
+     const pieces = std.math.divCeil(u64, total, @intCast(e.o.l2pf_chunk)) catch 1;
+     const grid: i64 = @max(1, @min(e.o.sms, @as(i64, @intCast(std.math.divCeil(u64, pieces, 128) catch 1))));
+-    const rows = e.take(sizes);
+     try e.ext("tf_dsv41_l2pf_v1.segments", &.{ .{ .opaque_table = (try e.buf("s.L{d}.pf.o", .{L}, .i64, &.{ rows, 2 })).t }, .{ .i = grid }, .{ .i = 128 }, .{ .i = e.o.l2pf_chunk }, .{ .b = true } });
+ }
+ 
+ pub fn paced(e: *Emitter, role: []const u8, rows: i64) !void {
++    if (rows == 0) return;
+     const ns: i64 = @max(1, @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(e.o.l2pf_chunk)) / e.o.l2pf_pace_gbps))));
+     try e.ext("tf_dsv41_l2pace_v1.paced", &.{ .{ .opaque_table = (try e.buf("{s}", .{role}, .i64, &.{ rows, 2 })).t }, .{ .i = e.o.l2pf_pace_ctas }, .{ .i = e.o.l2pf_chunk }, .{ .i = ns }, .{ .i = 0 } });
+ }
+@@ -105,11 +125,13 @@ pub fn paced(e: *Emitter, role: []const u8, rows: i64) !void {
+ /// Site "f" (after the attention sublayer): the router's gate, then the shared expert's gate and up trellises.
+ pub fn prefetchF(e: *Emitter, L: u32) !void {
+     if (e.o.format == .release_fp8) return;
++    if ((e.o.l2pf_site_mask & 2) == 0) return;
+     try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), e.take(try e.srcSizes(try e.l2pfSources(L, .f))));
+ }
+ 
+ /// Site "x" of the block before `nxt` (after its MoE): `nxt`'s x group, then its q group.
+ pub fn prefetchX(e: *Emitter, nxt: u32) !void {
+     if (e.o.format == .release_fp8) return;
++    if ((e.o.l2pf_site_mask & 4) == 0) return;
+     try e.paced(try e.fmt("s.L{d}.pf.x", .{nxt}), e.take(try e.srcSizes(try e.l2pfSources(nxt, .x))));
+ }
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+index e7773850..f902b83c 100644
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -40,7 +40,7 @@ pub fn settings(o: block.Options) !Settings {
+     };
+     for (fixed) |k| if (get(k.name)) |v| {
+         const x = @import("sys").environment.value(f64, k.name, v, k.want) catch return error.InvalidEnvironment;
+-        if (x != k.want) {
++        if (@abs(x - k.want) > 1e-4) {
+             log.err("{s}={s}: the Zig emitter's L2 prefetch launches use {d} (the reference's)", .{ k.name, v, k.want });
+             return error.InvalidEnvironment;
+         }
+@@ -62,8 +62,9 @@ pub fn take(out: *std.ArrayList(Span), a: std.mem.Allocator, srcs: []const block
+     for (srcs, at) |s, loc| {
+         if (left < 16) break;
+         const l = loc orelse continue;
+-        const start = std.mem.alignForward(u64, l.addr, 16);
+-        const end = @min(l.addr + s.bytes, l.end);
++        const base = l.addr + s.offset;
++        const start = std.mem.alignForward(u64, base, 16);
++        const end = @min(base + s.bytes, l.end);
+         if (end <= start) continue;
+         const n = @min(left, end - start) / 16 * 16;
+         if (n == 0) continue;
+@@ -146,7 +147,7 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+         p.tables += 1;
+     };
+     r.l2pf = &p.side;
+-    log.info("l2pf: bulk, {d} MiB a site, {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ f.opts.l2pf_budget >> 20, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
++    log.info("l2pf: bulk, {d:.1} MiB a site (mask={d}, f2={}, o_no_ix={}), {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d:.0} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ mib(f.opts.l2pf_budget), f.opts.l2pf_site_mask, f.opts.l2pf_f2, f.opts.l2pf_o_no_ix, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
+     return p;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 0b2194ed..b849762c 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -31,6 +31,18 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.kv_norm_store = try kvNormStore(&env);
+     f.opts.router_group_rot = try routerGroupRot(&env);
+     f.opts.x3ld_epi = try x3ldEpi(&env);
++    // GB10 L2PF knobs: propagate budget, pacing, site mask, and F2 K-major interleaved .f stripes to emitter & filler
++    if (env("TF_DSV41_L2PF_MB")) |v| {
++        const mb = try @import("sys").environment.value(f64, "TF_DSV41_L2PF_MB", v, 12.0);
++        if (mb > 0.0) f.opts.l2pf_budget = (@as(u64, @intFromFloat(@round(mb * 1024.0 * 1024.0))) / 16) * 16;
++    }
++    if (env("TF_DSV41_L2PF_PACE_GBPS")) |v| {
++        const gbps = try @import("sys").environment.value(f64, "TF_DSV41_L2PF_PACE_GBPS", v, 150.0);
++        if (gbps > 0.0) f.opts.l2pf_pace_gbps = gbps;
++    }
++    f.opts.l2pf_site_mask = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_L2PF_SITE_MASK", 7));
++    f.opts.l2pf_o_no_ix = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_O_NO_IX", false);
++    f.opts.l2pf_f2 = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_F2", false);
+     f.opts.pfd = try pfDense(a, io, &env);
+     // TF_DSV41_PF_4K: the forward's own options keep 2,048-row segments; 4,096-row ones use the prefill workspace
+     const big = try pf4k(&env);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index c990d454..38c9a937 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -15,6 +15,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ATTN_SPLIT_SWA_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_P2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DENSE_GB10", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_L2PF_SITE_MASK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 7, .forms = "bitmask 0..7 (bit0=o, bit1=f, bit2=x)" },
++    .{ .name = "TF_DSV41_L2PF_O_NO_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_L2PF_F2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_DRAFT_CHAIN_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MARGIN_CAL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

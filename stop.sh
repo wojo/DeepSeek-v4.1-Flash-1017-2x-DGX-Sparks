@@ -53,7 +53,7 @@ for i in $workers; do
 done
 if (( here == 0 && any == 0 )); then
   (( unknown == 0 )) || die "No container named $CONTAINER_NAME on the Sparks it could check; one it could not check may still run one"
-  [[ "${DRY_RUN:-0}" == 1 ]] || memguard_stop
+  [[ "${DRY_RUN:-0}" == 1 ]] || { docker rm -f "${VISION_CONTAINER:-dsv41-vision}" >/dev/null 2>&1 || true; memguard_stop; }
   if (( nw <= 1 )); then log "No container named $CONTAINER_NAME on either Spark: nothing to stop"
   else log "No container named $CONTAINER_NAME on any Spark: nothing to stop"; fi
   exit 0
@@ -107,6 +107,7 @@ stop_worker() {
 wpids=()
 for i in $workers; do if (( there[i] )); then stop_worker "$i" & wpids+=($!); fi; done
 if (( here )); then stop_here; fi
+docker rm -f "${VISION_CONTAINER:-dsv41-vision}" >/dev/null 2>&1 || true
 failed=0
 for p in "${wpids[@]}"; do wait "$p" || failed=1; done
 (( failed == 0 && unknown == 0 )) || exit 1            # a warning above said what is left

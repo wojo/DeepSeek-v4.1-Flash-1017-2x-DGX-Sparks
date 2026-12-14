@@ -1,15 +1,12 @@
 # Shared settings for start.sh, stop.sh and scripts/*.sh. A setting's value comes from the first of these that sets it:
 #   1. the environment: `PORT=9000 ./start.sh`
-#   2. scripts/local.sh (this setup's own values, above all WORKER; sourced as bash), then ./.env (KEY=value lines, read,
-#      never run): both are yours, not the repository's; where both set a key, local.sh wins
+#   2. scripts/local.sh (this setup's own values, above all WORKER and MODEL_DIR; sourced as bash), then ./.env
 #   3. the defaults below
-# The loading of local.sh and .env is the GLM-5.3-Flash recipe's (MiaAI-Lab/GLM-5.3-Flash-EXL3-2x-DGX-Sparks-TensorFold).
 _cfg_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 if [[ -f "$_cfg_root/scripts/local.sh" ]]; then
   declare -A _cfg_env=()
   while IFS= read -r _n; do _cfg_env[$_n]=${!_n}; done < <(compgen -e)
   source "$_cfg_root/scripts/local.sh"
-  # the environment wins over local.sh: put back any variable it had that local.sh changed
   for _n in "${!_cfg_env[@]}"; do [[ "${!_n-}" == "${_cfg_env[$_n]}" ]] || export "$_n=${_cfg_env[$_n]}"; done
   unset _cfg_env
 fi
@@ -28,224 +25,408 @@ fi
 unset _n _line _key _value
 
 # ---------------------------------------------------------------- the two Sparks
-# This machine serves rank 0 and the API; WORKER (an ssh target, key-based) is rank 1. The two are cabled directly
-# through their ConnectX-7 ports (scripts/nodes.sh finds the link).
 TP=2
 WORKER="${WORKER:-}"; FABRIC_PEER="${FABRIC_PEER:-}"
-MASTER_PORT="${MASTER_PORT:-29620}"  # the ranks' rendezvous port (keep it on the private link)
-# The rendezvous address: this node's address on the link to the worker (scripts/nodes.sh sets it from the link when it
-# is empty).
+MASTER_PORT="${MASTER_PORT:-29571}"
 MASTER_ADDR="${MASTER_ADDR:-}"
-SOCKET_IFNAME="${SOCKET_IFNAME:-}"     # NCCL's bootstrap socket's netdev on both nodes (default: the link's)
+SOCKET_IFNAME="${SOCKET_IFNAME:-}"
 
-# ---------------------------------------------------------------- the checkpoint, the engine, the kernel kit
-# The weights: Mia's AI Lab's EAQ EXL3 quantization of DeepSeek-V4.1-Flash-1017 at 2.9 bits a weight (39 shards,
-# ~196 GiB; the vision tower and the DSpark draft blocks are in it). EAQ v1 is the default: Mia's model card keeps it
-# the recommended pack. EAQ v1.1 is experimental (no perplexity or KL measurement against the unquantized model): set
-# EAQ_V1_1=1 for it. v1.1 keeps v1's widths but stores 27 indexer/compressor linears as BF16, so the engine must have
-# the mixed-pack loader; the image has it. Neither pack holds Engram's n-gram tables: they are read unquantized from
-# the base model's shards 47 and 48 (ENGRAM_ID, ~203 GB), which this Spark downloads beside it.
-EAQ_V1_1="${EAQ_V1_1:-0}"   # 0: EAQ v1 (recommended); 1: EAQ v1.1 (experimental, BF16 mixed pack)
-_default_id=Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw
-_default_rev=45ee5d0fd106c94a3d77f721e09cbb2f50e5a16b
-if [[ "$EAQ_V1_1" == 1 ]]; then
-  _default_id=Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1.1-2.9-bpw
-  _default_rev=aee640e2afba93be683bb5b9b420115fe7fbac20
-fi
-MODEL_ID="${MODEL_ID:-$_default_id}"
-_rev=""
-case "$MODEL_ID" in
-  Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw) _rev=45ee5d0fd106c94a3d77f721e09cbb2f50e5a16b ;;
-  Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1.1-2.9-bpw) _rev=aee640e2afba93be683bb5b9b420115fe7fbac20 ;;
-esac
-MODEL_REVISION="${MODEL_REVISION-$_rev}"
-# Keys' matching Mia EAQ 2.9 bpw overlay (not a standalone checkpoint). It matches EAQ v1, not v1.1: ABLIT=1 with
-# EAQ v1.1 is refused below; leave EAQ_V1_1=0 (the default) for the overlay.
-export ABLIT="${ABLIT:-0}"
-ABLIT_ID=drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated
-ABLIT_REVISION="${ABLIT_REVISION:-0bdc2036113c4fdda38ef6005b3cbc0bc0dfa0f0}"
-ABLIT_SIDECAR=exl3_wo_b_l10_35_mia29.safetensors
+# ---------------------------------------------------------------- weights & Engram
+# Local directory holding the EXL3 (mul1) DeepSeek-V4.1-Flash checkpoint on this Spark (and synced to WORKER_MODEL_DIR).
+MODEL_DIR="${MODEL_DIR:-/home/zurih/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw}"
+WORKER_MODEL_DIR="${WORKER_MODEL_DIR:-$MODEL_DIR}"
+MODEL_NAME="${MODEL_NAME:-$(basename "$MODEL_DIR")}"
+
+# External Engram tables (layers 1 & 14) from the base release, packed per rank via tf-dsv41-engram-pack.
 ENGRAM_ID="${ENGRAM_ID:-deepseek-ai/DeepSeek-V4.1-Flash-1017}"
 _erev=""; [[ "$ENGRAM_ID" == deepseek-ai/DeepSeek-V4.1-Flash-1017 ]] && _erev=1bae0e1088993b9b82de08f59de5be5a34e42170
 ENGRAM_REVISION="${ENGRAM_REVISION-$_erev}"
-# Only these files of the base model are downloaded (the card's sha256 and sizes: scripts/prepare.sh checks them)
 ENGRAM_SHARDS="${ENGRAM_SHARDS:-model-00047-of-00048.safetensors model-00048-of-00048.safetensors}"
-# The 1017 release's two shards' sizes (the model card's, as scripts/prepare.sh checks them): HEAD_ENGRAM_DIR is checked against them
 declare -A ENGRAM_SHARD_SIZE=([model-00047-of-00048.safetensors]=101535150936 [model-00048-of-00048.safetensors]=101537926640)
-# The engine: BertholomusAI's TensorFold fork, branch deepseek-v41-zig (the DeepSeek-V4.1-Flash family on TensorFold's
-# native Zig engine, two nodes), at the head of that branch; it serves both ranks.
-TF_REPO="${TF_REPO:-https://github.com/bertholomus/TensorFold.git}"
-TF_REF="${TF_REF:-fbbc97132cd004237d9887b8d3185896efaedc5c}"   # the branch tip of 2026-10-23 (was 629c524a; docs/zig-engine.md, "The pin")
-# The inputs' tools: the same fork's branch deepseek-v41-zig-tp4, at the commit of the four-node recipe v0.1.1. It adds
-# what the two-node branch lacks: tf-dsv41-rank-cache (a rank's weight file from the checkpoint alone, no GPU, no
-# Python) and the standalone token-map and RoPE-table scripts. Only those are taken; it does not serve here.
-INPUTS_REF="${INPUTS_REF:-59402086381a42c74d53053443224eec2790b4c5}"
-# The family's kernel kit (its Triton kernels as captured binaries, the EXL3 kernels, Engram's constants, the vision
-# tower's attention kernel): the kit/ of BertholomusAI's two-node recipe, checked against its MANIFEST; the RoPE tables
-# and the image routing bias are made from the checkpoint.
-KIT_REPO="${KIT_REPO:-https://github.com/bertholomus/deepseek-v4.1-tensorfold-tp2-2xgb10.git}"
-KIT_REF="${KIT_REF:-abe07c7d509a0199cc7fec15263be2aa52ac652f}"
+
+# ---------------------------------------------------------------- upstream TensorFold engine
+TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
+TF_REF="${TF_REF:-83b5b7f186570f74066f31454b43f499d54a8628}"
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
-ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"   # zig-aarch64-linux-0.17.0.tar.xz
-# Where zig/Dockerfile downloads the compiler: these community mirrors first (space-separated; each serves
-# <base>/zig-aarch64-linux-<version>.tar.xz), then ziglang.org, each with bounded retries, the first that serves
-# ZIG_SHA256 wins. Set but empty (ZIG_MIRRORS=): ziglang.org only. Not part of the image hash (the bytes are pinned).
+ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
 ZIG_MIRRORS="${ZIG_MIRRORS-https://zig.linus.dev/zig}"
 BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
+
+# Build-only reference tools for Triton AOT cubins (aot/) and RoPE tables (rope.bin)
+REF_TF_REV="${REF_TF_REV:-c4646171139ee8a3c38103eaa1699dad226ec12b}"
+REF_RECIPE_REPO="${REF_RECIPE_REPO:-https://github.com/jayleaton/deepseek-v41-tensorfold-spark.git}"
+REF_RECIPE_REV="${REF_RECIPE_REV:-c2ff5c723979b258dd40dbbc8177d19b2911ee45}"
+REF_PATCHES_REV="${REF_PATCHES_REV:-391d677b300d9b53e64f4265a261c0b329ea58e0}"
+
 image_hash() {
   ( cd "$_cfg_root" || exit 1
-    cat zig/patches/*.patch 2>/dev/null
-    cat zig/patches-inputs/*.patch 2>/dev/null
+    cat zig/patches-upstream/*.patch 2>/dev/null
     cat zig/Dockerfile
-    echo "$TF_REPO $TF_REF $INPUTS_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE"
+    echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE"
   ) | sha256sum | cut -c1-12
 }
-TAG_BASE="exl3-tp2"             # the image tag's prefix: <TAG_BASE>-<image hash>
+TAG_BASE="dsv41-mul1-tp2"
 IMAGE="${IMAGE:-tensorfold-dsv41:$TAG_BASE-$(image_hash)}"
-# A published image of these pins, if any (scripts/publish-image.sh pushes it; the registry handling is the GLM-5.3-Flash
-# recipe's): prepare.sh pulls $GHCR_IMAGE:<TAG_BASE>-<hash>, or, when IMAGE_TAG names that tag and IMAGE_DIGEST is set,
-# the pinned digest (a tag can be moved, a digest cannot), and builds locally when there is none. None is published yet.
-GHCR_IMAGE="${GHCR_IMAGE:-ghcr.io/miaai-lab/deepseek-v4.1-flash-1017-2x-dgx-sparks-tensorfold}"
-IMAGE_TAG="${IMAGE_TAG:-}"
-IMAGE_DIGEST="${IMAGE_DIGEST:-}"
-prebuilt_image() {
-  local tag="${TAG_BASE}-$(image_hash)"
-  if [[ "$tag" == "$IMAGE_TAG" && -n "$IMAGE_DIGEST" ]]; then echo "$GHCR_IMAGE@$IMAGE_DIGEST"; else echo "$GHCR_IMAGE:$tag"; fi
-}
-CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"   # the same name on both Sparks
+CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 
 # ---------------------------------------------------------------- serving
-SERVED_NAME="${SERVED_NAME:-DeepSeek-V4.1-Flash-1017}"
+SERVED_NAME="${SERVED_NAME:-DeepSeek-V4.1-Flash-1214}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
-# A request's positions at most (prompt and reply). The model's window is 1,048,576 tokens. The streams share a pool of
-# CONTEXT positions (rank 1's --pool is rank 0's --context), so PARALLEL streams at the full window take turns.
 CONTEXT="${CONTEXT:-1048576}"
-# zig/patches/0008: the positions the streams' extents and kept prompts share (rank 0's and rank 1's --pool), when more than CONTEXT: more
-# long prompts stay resident (each kept prompt holds its extent) and more long requests run at once. Empty (default): CONTEXT, as before.
-# It may not be smaller than CONTEXT. Its KV caches grow with it (about 0.9 GiB a rank per 1,048,576 positions, in host memory: measure the
-# head's headroom first, see docs/memory-and-safety.md); the RoPE tables stay the window's size. TF_DS_POOL, and TF_DS_WINDOW (= CONTEXT) on both ranks.
-# With KV_SHARD=1 (scripts/port.sh) the same POOL is cut into one part a Spark, each holding a whole CONTEXT window, and each Spark
-# keeps only its own part's compressed KV: about half the KV memory a Spark for the same POOL (measured at 2,101,248 positions:
-# 1,062 MiB a rank against 1,783 MiB replicated; decode 1-4% slower). Empty with KV_SHARD=1: the pool it needs (2,101,248 at 1,048,576).
-POOL="${POOL:-}"
-PARALLEL="${PARALLEL:-4}"              # requests at once (the engine's streams, TF_DS_STREAMS; the family measured 4)
-ROUND_ROWS="${ROUND_ROWS:-}"           # empty or 16: the pinned kit only has row kernels through 16 (issue #23)
-MAX_TOKENS="${MAX_TOKENS:-32768}"      # a reply's budget when a request sets none
-THINKING="${THINKING:-1}"              # think first unless a request turns it off
-# The reasoning effort when a request names none: low, medium, high or xhigh (empty: the chat template's default)
-REASONING_EFFORT="${REASONING_EFFORT:-}"
-# Reasoning tokens a reply may spend before the engine closes the think block itself (tensorfold-native --thinking-budget; empty: no
-# cap). A request's own thinking_budget wins. With no cap, a turn on a hard task can spend its whole MAX_TOKENS thinking and end
-# with no text and no tool call (finish_reason length).
-THINKING_BUDGET="${THINKING_BUDGET:-}"
-# 1: the chat template sees no assistant turn's reasoning_content (tensorfold-native --drop-reasoning-history, patch 0057). A client
-# that replays every turn's reasoning in a tool loop (omp does; the template keeps it all once tools are present) otherwise shows
-# the model its own earlier thinking at every step, and long agent runs drifted into flat, then repeating reasoning (loops).
-DROP_REASONING_HISTORY="${DROP_REASONING_HISTORY:-0}"
-# The family's measured sampling (BertholomusAI's two-node launch): temperature 1.0, top_p 0.95, from the 20 likeliest
-# tokens (the family's exact sampler needs a top-k). A request's own values win.
-TEMPERATURE="${TEMPERATURE:-1.0}"
-TOP_P="${TOP_P:-0.95}"
-TOP_K="${TOP_K:-20}"
-DRAFTS="${DRAFTS:-1}"                  # the checkpoint's own DSpark draft blocks (exact: drafted replies equal plain)
-# The engine's settings as BertholomusAI's served two-node launch has them: CUDA graphs, the mixes' side stream, the
-# paced L2 prefetch, Engram reads by Linux AIO. RDMA: the decode-size exchanges between the nodes over RoCE instead of
-# NCCL, on each node's RoCE devices (scripts/nodes.sh finds them).
-RDMA="${RDMA:-1}"
-# zig/patches/0010: the RDMA proxy naps once quiet for RDMA_IDLE_S seconds, RDMA_NAP_US between looks. 0 keeps the
-# always-spinning proxy (the stock engine's behavior). A decode round's gathers never see a nap.
-RDMA_IDLE_S="${RDMA_IDLE_S:-2}"       # 0 to 3600 seconds
-RDMA_NAP_US="${RDMA_NAP_US:-500}"    # 1 to 1000000 microseconds; bounds wake and shutdown delay
+POOL_TOKENS="${POOL_TOKENS:-2097152}"
+PARALLEL="${PARALLEL:-4}"
+MAX_TOKENS="${MAX_TOKENS:-32768}"
+THINKING="${THINKING:-1}"
+REASONING_EFFORT="${REASONING_EFFORT:-high}"
+DRAFTS="${DRAFTS:-1}"
+COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
-# zig/patches/0033: with GRAPHS=1, the captured CUDA graphs each rank keeps at most; past it the least recently replayed
-# one is destroyed and captured again when it comes up. 0 keeps every one, as before 0033: they add up over days of
-# growing conversations (rows x context buckets x stretches) and are never freed (issue #69).
-GRAPH_CAP="${GRAPH_CAP:-128}"
-SIDE="${SIDE:-1}"
-PREFETCH="${PREFETCH:-1}"
-ENGRAM_AIO="${ENGRAM_AIO:-1}"
-# TF_DS_REPLAY_FLOOR=1 is the family's served setting: a last prompt chunk of 16 rows or fewer reads its window from the
-# replay cut, not from the previous request's keys. It goes to both ranks.
-REPLAY_FLOOR="${REPLAY_FLOOR:-1}"
-# zig/patches/0005 (issue #3; pull request #5 by Coinupbtc): milliseconds a long prompt pass gives, between two of its chunks, to decode
-# rounds for the streams already live (and to their cancels): TF_DS_PREFILL_INTERLEAVE_MS, read by rank 0 only. 0: the pass runs to
-# its end first, as before. 250 is what PR #5 and this recipe measured. Each such stop costs the long prompt about the time given.
-PREFILL_INTERLEAVE_MS="${PREFILL_INTERLEAVE_MS:-250}"
+KV_SPLIT="${KV_SPLIT:-0}"
+KV_SPLIT_COMPACT="${KV_SPLIT_COMPACT:-1}"
+KV_SPLIT_DEDUP="${KV_SPLIT_DEDUP:-1}"
+KV_SPLIT_EARLY="${KV_SPLIT_EARLY:-1}"
+KV_SPLIT_HISTORY="${KV_SPLIT_HISTORY:-1}"
+FORMS_INPLACE="${FORMS_INPLACE:-1}"
+EXPERT_TOPP="${EXPERT_TOPP-0.85}"
+IMAGES_MODE="${IMAGES_MODE:-native}"
+GRAMMAR="${GRAMMAR:-1}"
+SESSIONS="${SESSIONS:-1}"
+SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
+SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
+ENGRAM_GATE="${ENGRAM_GATE:-1}"
+ENGRAM_WARM="${ENGRAM_WARM:-1}"
+ENGRAM_REAP_BATCH="${ENGRAM_REAP_BATCH:-1}"
+ENGRAM_CACHE="${ENGRAM_CACHE:-524288}"
+L2PF="${L2PF:-1}"
+L2PF_MB="${L2PF_MB:-12}"
+L2PF_O_MB="${L2PF_O_MB:-16}"
+L2PF_F_MB="${L2PF_F_MB:-11}"
+L2PF_X_MB="${L2PF_X_MB:-16}"
+L2PF_HEAD_MB="${L2PF_HEAD_MB:-16}"
+L2PF_DELAY_US="${L2PF_DELAY_US:-}"
+L2PF_ENGRAM_LATE="${L2PF_ENGRAM_LATE:-1}"
+ENGRAM_WKV_SHARD="${ENGRAM_WKV_SHARD:-1}"
+L2PF_PACE_GBPS="${L2PF_PACE_GBPS:-150}"
+L2PF_SITE_MASK="${L2PF_SITE_MASK:-}"
+L2PF_O_NO_IX="${L2PF_O_NO_IX:-}"
+L2PF_F2="${L2PF_F2:-1}"
+ATTN_SPLIT_P2="${ATTN_SPLIT_P2:-1}"
+DENSE_GB10="${DENSE_GB10:-1}"
+MHC_SITE_ROWS="${MHC_SITE_ROWS:-512}"
+DSPARK_WIDTH="${DSPARK_WIDTH:-5}"
+DSPARK_NARROW="${DSPARK_NARROW:-3}"
+MARKOV_FULL="${MARKOV_FULL:-2}"
+DRAFT_ALPHA="${DRAFT_ALPHA:-}"
+DRAFT_BETA="${DRAFT_BETA:-}"
+DRAFT_TOPP="${DRAFT_TOPP:-}"
+PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
+EXACT_MC="${EXACT_MC:-}"
+PREFETCH_AHEAD="${PREFETCH_AHEAD:-1}"
+R1="${R1:-1}"
+OWN_PREFILL="${OWN_PREFILL:-1}"
+PREFILL_MODE="${PREFILL_MODE:-replay}"
+PF_DENSE="${PF_DENSE:-fused}"
+GM_V2="${GM_V2:-1}"
+GM_V3="${GM_V3:-1}"
+PF_OVERLAP="${PF_OVERLAP:-0}"
+PF_OVERLAP_SITE="${PF_OVERLAP_SITE:-0}"
+PF_4K="${PF_4K:-0}"
+PF_WS_SHARE="${PF_WS_SHARE:-0}"
+GM_GU2="${GM_GU2:-0}"
+INDEX_BUDGET_MIB="${INDEX_BUDGET_MIB:-64}"
+INDEX_BOUND="${INDEX_BOUND:-1}"
+SHORT_IDX_SKIP="${SHORT_IDX_SKIP:-1}"
+STREAM_RB="${STREAM_RB:-2}"
+KV_NORM_STORE="${KV_NORM_STORE:-1}"
+KV_SKIP_CLEAN_SYNC="${KV_SKIP_CLEAN_SYNC:-1}"
+ROUTER_GROUP_ROT="${ROUTER_GROUP_ROT:-1}"
+X3LD_EPI="${X3LD_EPI:-1}"
+ATTN_SPLIT_ROWS="${ATTN_SPLIT_ROWS:-}"
+ATTN_SPLIT_SWA_ROWS="${ATTN_SPLIT_SWA_ROWS:-}"
+DRAFT_ATTN_SPLIT_ROWS="${DRAFT_ATTN_SPLIT_ROWS:-}"
+MHC_PFDEC="${MHC_PFDEC:-0}"
+COEF_LATE="${COEF_LATE:-0}"
+LIN2="${LIN2:-1}"
+LIN2_CLUSTER="${LIN2_CLUSTER:-0}"
+ROUND_GRAPH="${ROUND_GRAPH:-1}"
+ROUND_GRAPH_HEAD="${ROUND_GRAPH_HEAD:-}"
+CALIB="${CALIB:-zig}"
+DEPTH_JOINT="${DEPTH_JOINT:-2}"
+DEPTH_HOST_MS="${DEPTH_HOST_MS:-0.5}"
+DEPTH_FAIR="${DEPTH_FAIR:-0.0}"
+ROCE_CHUNKED_KB="${ROCE_CHUNKED_KB:-0}"
+SAMPLED_CAL="${SAMPLED_CAL:-1}"
+SAMP_BATCH="${SAMP_BATCH:-1}"
+DRAFT_BATCH_PROJ="${DRAFT_BATCH_PROJ:-1}"
+DRAFT_CHAIN="${DRAFT_CHAIN:-1}"
+DRAFT_CHAIN_CUDA="${DRAFT_CHAIN_CUDA:-1}"
+MARGIN_CAL="${MARGIN_CAL:-1}"
+NUCLEUS="${NUCLEUS:-64}"
+DRAFT_OVERLAP="${DRAFT_OVERLAP:-1}"
+DRAFT_CAPTURE="${DRAFT_CAPTURE:-1}"
+SPEC_NUCLEUS="${SPEC_NUCLEUS:-1}"
+if [[ -z "${ADAPT_BYPASS+x}" ]]; then
+  if [[ -z "$EXPERT_TOPP" ]]; then ADAPT_BYPASS=4; else ADAPT_BYPASS=0; fi
+fi
+DRAFT_TEMP_SCALE="${DRAFT_TEMP_SCALE:-}"
+DRAFT_TEMP_ADAPT="${DRAFT_TEMP_ADAPT:-0}"
+HYBRID_SPARK="${HYBRID_SPARK:-0}"
+MARKOV_FP8="${MARKOV_FP8:-1}"
+COPY_DRAFTER="${COPY_DRAFTER:-1}"
+COPY_FIRST="${COPY_FIRST:-1}"
+LOOKUP="${LOOKUP:-1}"
+LOOKUP_MIN="${LOOKUP_MIN:-4}"
+PREDICTION="${PREDICTION:-1}"
+PREDICTION_MAX="${PREDICTION_MAX:-65536}"
+VISION="${VISION:-1}"
+VISION_PORT="${VISION_PORT:-18950}"
+VISION_ADDR="${VISION_ADDR:-127.0.0.1:$VISION_PORT}"
+VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"
+VISION_MAX_ROWS="${VISION_MAX_ROWS:-40000}"
+VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
+SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
+FLOOR_GIB="${FLOOR_GIB:-5}"
+FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-4}"
+PLAN_TIMEOUT="${PLAN_TIMEOUT:-1800}"
+STALL_EXIT_S="${STALL_EXIT_S:-300}"
 
-# ---------------------------------------------------------------- files
+# ---------------------------------------------------------------- files & directories
 HF_CACHE="${HF_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}}"
-# What the ranks read besides the checkpoint: rank 0's weight file, Engram's token map and the kernel kit, under HF_CACHE
-# so that one NFS export serves the worker too.
-DATA_SUB="tensorfold-dsv41/${MODEL_REVISION:0:8}"
-[[ "$ABLIT" != 1 ]] || DATA_SUB+="-ablit-${ABLIT_REVISION:0:8}"
-DATA_DIR="$HF_CACHE/$DATA_SUB"
-KIT_SUB="tensorfold-dsv41/kit-${KIT_REF:0:8}"
-# The worker reads this Spark's HF_CACHE over NFS (the recipe's only mode: one copy of the 196 GiB checkpoint, here): a
-# read-only docker volume NFS_VOLUME on the worker that prepare.sh creates (no sudo there). This Spark must export
-# NFS_PATH (default: HF_CACHE; "/" for an NFSv4 export with fsid=0) to the worker's address on its link. NFS_SERVER: the
-# head's address the worker mounts from (default: the head's address on the link, found by scripts/nodes.sh).
 NFS_PATH="${NFS_PATH:-$HF_CACHE}"
 NFS_SERVER="${NFS_SERVER:-}"
 NFS_VOLUME="${NFS_VOLUME:-dsv41-1017-exl3-hf}"
-# On the worker's own disk (paths on the worker): Engram's tables (a decode round reads ~70 random 4 KiB rows from
-# them; over NFS that took most of a round), and its weight file (~106 GB; written there by prepare.sh from the
-# checkpoint over NFS, so it never crosses the network twice).
-WORKER_ENGRAM_DIR="${WORKER_ENGRAM_DIR:-\$HOME/.cache/dsv41-tensorfold/engram-${ENGRAM_REVISION:0:8}}"
-WORKER_CACHE_DIR="${WORKER_CACHE_DIR:-\$HOME/.cache/dsv41-tensorfold/rank-cache-${MODEL_REVISION:0:8}}"
-# Keep stock and abliterated weights separate even when the user sets WORKER_CACHE_DIR.
-if [[ "$ABLIT" == 1 && "$WORKER_CACHE_DIR" != *"-ablit-${ABLIT_REVISION:0:8}" ]]; then
-  WORKER_CACHE_DIR+="-ablit-${ABLIT_REVISION:0:8}"
-fi
-STATE_DIR="${STATE_DIR:-$HOME/.local/state/dsv41-tensorfold}"   # locks and the prepared marker
-LOG_DIR="${LOG_DIR:-$HOME/.cache/dsv41-tensorfold/logs}"
+HEAD_NFS_SERVER="${HEAD_NFS_SERVER:-}"
+HEAD_NFS_VOLUME="${HEAD_NFS_VOLUME:-dsv41-hf-head}"
+
+CACHE_ROOT="${CACHE_ROOT:-$HOME/.cache/dsv41-tensorfold}"
+HEAD_ENGRAM_DIR="${HEAD_ENGRAM_DIR:-$CACHE_ROOT/engram-${ENGRAM_REVISION:0:8}-r0}"
+WORKER_ENGRAM_DIR="${WORKER_ENGRAM_DIR:-\$HOME/.cache/dsv41-tensorfold/engram-${ENGRAM_REVISION:0:8}-r1}"
+ASSETS_DIR="${ASSETS_DIR:-$CACHE_ROOT/assets-${MODEL_NAME}-ctx${CONTEXT}}"
+WORKER_ASSETS_DIR="${WORKER_ASSETS_DIR:-\$HOME/.cache/dsv41-tensorfold/assets-${MODEL_NAME}-ctx${CONTEXT}}"
+PREPARED_DIR="${PREPARED_DIR:-$CACHE_ROOT/prepared-${MODEL_NAME}}"
+WORKER_PREPARED_DIR="${WORKER_PREPARED_DIR:-\$HOME/.cache/dsv41-tensorfold/prepared-${MODEL_NAME}}"
+SESSIONS_DIR="${SESSIONS_DIR:-$CACHE_ROOT/sessions-${MODEL_NAME}}"
+WORKER_SESSIONS_DIR="${WORKER_SESSIONS_DIR:-\$HOME/.cache/dsv41-tensorfold/sessions-${MODEL_NAME}}"
+RUNTIME_CACHE_DIR="${RUNTIME_CACHE_DIR:-$CACHE_ROOT/cache-${MODEL_NAME}}"
+WORKER_RUNTIME_CACHE_DIR="${WORKER_RUNTIME_CACHE_DIR:-\$HOME/.cache/dsv41-tensorfold/cache-${MODEL_NAME}}"
+
+STATE_DIR="${STATE_DIR:-$HOME/.local/state/dsv41-tensorfold}"
+LOG_DIR="${LOG_DIR:-$CACHE_ROOT/logs}"
 LOG_KEEP="${LOG_KEEP:-10}"
-# Each rank's container log (docker's json-file driver) rotates once it reaches LOG_MAX_SIZE, keeping LOG_MAX_FILE files:
-# the engine writes an access line for every response, so a monitoring poll grew it for as long as the container ran
-# (issue #49). stop.sh saves what docker kept. LOG_MAX_SIZE= (empty) leaves the docker daemon's own log settings.
 LOG_MAX_SIZE="${LOG_MAX_SIZE-100m}"
 LOG_MAX_FILE="${LOG_MAX_FILE:-3}"
 HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
-# Rank 0 can read the checkpoint over NFS too, from HEAD_NFS_SERVER (an address of the NFS server that reaches this Spark),
-# through a docker volume HEAD_NFS_VOLUME that start.sh creates here (the docker daemon mounts it: no root, and it survives a
-# reboot). Empty: rank 0 reads HF_CACHE as a host path. Not sshfs: it reports every file as type "unknown", which the engine
-# skips, so it finds no weight file (NoRankCache).
-HEAD_NFS_SERVER="${HEAD_NFS_SERVER:-}"
-# Engram's tables on this Spark's own disk (a folder with the base model's shards 47 and 48, as WORKER_ENGRAM_DIR is on the worker),
-# mounted into rank 0 at /engram. Without it rank 0 reads them from HF_CACHE: over NFS a random 4 KiB read took 942 us here
-# against 90 us from the worker's local copy, and a decode round or a prefill chunk makes many of them. Empty: HF_CACHE.
-# With the spill tier on, the engine's rank fingerprint compares this folder's files with the worker's (name and size,
-# read through symlinks), so the HF snapshot rank 0 reads when this is empty lists the same files as WORKER_ENGRAM_DIR;
-# start.sh's port_engram_check refuses folders that differ before anything is stopped (issue #61).
-HEAD_ENGRAM_DIR="${HEAD_ENGRAM_DIR:-}"
-HEAD_NFS_VOLUME="${HEAD_NFS_VOLUME:-dsv41-hf-head}"
 
-# ---------------------------------------------------------------- memory
-# A Spark's GPU shares its 121 GiB with the host: a rank that takes it all does not fail cleanly, the machine freezes and has
-# to be power-cycled. Two guards:
-#  - MIN_AVAIL_GIB: start.sh refuses to start unless each Spark has this much memory available (the weights, 98.9 GiB, plus
-#    the engine's own 12.2 GiB reserve). 0 turns the check off. Available is MemAvailable plus the pages parked on the
-#    kernel's per-CPU free lists beyond their resting level, as the engine's startup budget counts it (GLM 0119;
-#    scripts/memavail.sh): a docker save | load or an image build leaves several GiB there for a minute or two.
-#    MIN_AVAIL_WAIT_S: it re-reads the memory for up to this many seconds before refusing (0 reads once): the page cache a
-#    build or a large copy just left is counted as available only as it is written back, and parked pages drain (120).
-#  - MEMGUARD_GIB: scripts/memguard.sh runs on both Sparks while the server is up and kills the rank's container when the
-#    memory available stays under this floor for MEMGUARD_HOLD_S seconds without coming back over it (GiB, decimals allowed:
-#    2.5; 0 turns the guard off), or at once when it falls under MEMGUARD_HARD_GIB. A long prompt's workspace takes a few GiB
-#    for a moment and gives them back: that dip is logged, not killed.
-# Do not lower TENSORFOLD_MEMORY_RESERVE_GIB to make the weights fit: the engine then takes the reserve too (a rank 0 with a
-# 10 GiB reserve froze its Spark).
-MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-112}"
+# ---------------------------------------------------------------- memory guards
+MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-110}"
 MIN_AVAIL_WAIT_S="${MIN_AVAIL_WAIT_S:-120}"
 MEMGUARD_GIB="${MEMGUARD_GIB:-2.5}"
 MEMGUARD_HOLD_S="${MEMGUARD_HOLD_S:-4}"
 MEMGUARD_HARD_GIB="${MEMGUARD_HARD_GIB:-1}"
 
-# ---------------------------------------------------------------- the ported features (off by default: spill v2, KV sharding)
-# Spill v2 (SPILL_GIB, SPILL_DIR, WORKER_SPILL_DIR, SPILL_FLOOR_GIB, SPILL_QUOTA_GIB), KV sharding (KV_SHARD,
-# KV_SHARD_DECODE; it builds on POOL above): defaults, checks and their mapping to the engine's flags and variables in
-# scripts/port.sh (docs/PORT-RECIPE.md).
-source "$_cfg_root/scripts/port.sh"
+# Shared engine env vars passed to both ranks AND to `tf-dsv41-assets aot-needs` so AOT matches serving 1:1.
+dsv41_engine_env() {
+  local -n _out=$1
+  _out=(
+    "TF_EXPERIMENTAL=deepseek"
+    "TF_TP_WORLD=$TP"
+    "TF_COMM_BACKEND=$COMM_BACKEND"
+    "TF_DSV41_ASSETS=/assets"
+    "TF_DSV41_ENGRAM_DIR=/engram"
+    "TF_DSV41_PREPARED=/prepared"
+    "TF_DSV41_PREPARED_WRITE=1"
+    "TF_DSV41_CONTEXT=$CONTEXT"
+    "TF_DSV41_POOL_TOKENS=$POOL_TOKENS"
+    "TF_DSV41_SLOTS=$PARALLEL"
+    "TF_DSV41_DRAFTS=$DRAFTS"
+    "TF_DSV41_SLOT_DRAFTS=$DRAFTS"
+    "TF_DSV41_SPEC_DRAFT=$DRAFTS"
+    "TF_DSV41_DRAFT_GRAPHS=$DRAFTS"
+    "TF_DSV41_GRAPHS=$GRAPHS"
+    "TF_DSV41_R1=$R1"
+    "TF_DSV41_OWN_PREFILL=$OWN_PREFILL"
+    "TF_DSV41_SAMPLING=1"
+    "TF_DSV41_KV_SPLIT=$KV_SPLIT"
+    "TF_DSV41_KV_SPLIT_COMPACT=$KV_SPLIT_COMPACT"
+    "TF_DSV41_KV_SPLIT_DEDUP=$KV_SPLIT_DEDUP"
+    "TF_DSV41_KV_SPLIT_EARLY=$KV_SPLIT_EARLY"
+    "TF_DSV41_KV_SPLIT_HISTORY=$KV_SPLIT_HISTORY"
+    "TF_DSV41_FORMS_INPLACE=$FORMS_INPLACE"
+    "TF_DSV41_FLOAT_LINEAR=1"
+    "TF_DSV41_IMAGES=$IMAGES_MODE"
+    "TF_DSV41_BIAS_VL=1"
+    "TF_DSV41_GRAMMAR=$GRAMMAR"
+    "TENSORFOLD_TOOL_GRAMMAR=0"
+    "TF_DSV41_SESSIONS=$SESSIONS"
+    "TF_DSV41_SESSION_RAM_MIB=$SESSION_RAM_MIB"
+    "TF_DSV41_SESSION_DISK=/sessions"
+    "TF_DSV41_SESSION_DISK_GIB=$SESSION_DISK_GIB"
+    "TF_DSV41_SESSION_DISK_MIN=1024"
+    "TF_DSV41_ENGRAM_GATE=$ENGRAM_GATE"
+    "TF_DSV41_ENGRAM_WARM=$ENGRAM_WARM"
+    "TF_DSV41_ENGRAM_REAP_BATCH=$ENGRAM_REAP_BATCH"
+    "TF_DSV41_ENGRAM_CACHE=$ENGRAM_CACHE"
+    "TF_DSV41_L2PF=$L2PF"
+    "TF_DSV41_L2PF_MB=$L2PF_MB"
+    "TF_DSV41_L2PF_PACE_GBPS=$L2PF_PACE_GBPS"
+    "TF_DSV41_PREFETCH_AHEAD=$PREFETCH_AHEAD"
+    "TF_DSV41_PREFILL=$PREFILL_MODE"
+    "TF_DSV41_PF_DENSE=$PF_DENSE"
+    "TF_DSV41_GM_V2=$GM_V2"
+    "TF_DSV41_GM_V3=$GM_V3"
+    "TF_DSV41_PF_OVERLAP=$PF_OVERLAP"
+    "TF_DSV41_PF_OVERLAP_SITE=$PF_OVERLAP_SITE"
+    "TF_DSV41_INDEX_BUDGET_MIB=$INDEX_BUDGET_MIB"
+    "TF_DSV41_INDEX_BOUND=$INDEX_BOUND"
+    "TF_DSV41_SHORT_IDX_SKIP=$SHORT_IDX_SKIP"
+    "TF_DSV41_STREAM_RB=$STREAM_RB"
+    "TF_DSV41_KV_NORM_STORE=$KV_NORM_STORE"
+    "TF_DSV41_KV_SKIP_CLEAN_SYNC=$KV_SKIP_CLEAN_SYNC"
+    "TF_DSV41_ROUTER_GROUP_ROT=$ROUTER_GROUP_ROT"
+    "TF_DSV41_X3LD_EPI=$X3LD_EPI"
+    "TF_DSV41_MHC_PFDEC=$MHC_PFDEC"
+    "TF_DSV41_COEF_LATE=$COEF_LATE"
+    "TF_DSV41_LIN2=$LIN2"
+    "TF_DSV41_LIN2_CLUSTER=$LIN2_CLUSTER"
+    "TF_DSV41_ROUND_GRAPH=$ROUND_GRAPH"
+    "TF_DSV41_CALIB=$CALIB"
+    "TF_DSV41_CALIB_DIR=/cache/calib"
+    "TF_DSV41_SAMPLED_CAL=$SAMPLED_CAL"
+    "TF_DSV41_SAMP_BATCH=$SAMP_BATCH"
+    "TF_DSV41_DRAFT_BATCH_PROJ=$DRAFT_BATCH_PROJ"
+    "TF_DSV41_DRAFT_CHAIN=$DRAFT_CHAIN"
+    "TF_DSV41_DRAFT_OVERLAP=$DRAFT_OVERLAP"
+    "TF_DSV41_SPEC_NUCLEUS=$SPEC_NUCLEUS"
+    "TF_DSV41_DRAFT_TEMP_ADAPT=$DRAFT_TEMP_ADAPT"
+    "TF_DSV41_HYBRID_SPARK=$HYBRID_SPARK"
+    "TF_DSV41_MARKOV_FP8=$MARKOV_FP8"
+    "TF_DSV41_COPY_DRAFTER=$COPY_DRAFTER"
+    "TF_DSV41_COPY_FIRST=$COPY_FIRST"
+    "TF_DSV41_LOOKUP=$LOOKUP"
+    "TF_DSV41_LOOKUP_MIN=$LOOKUP_MIN"
+    "TF_DSV41_PREDICTION=$PREDICTION"
+    "TF_DSV41_PREDICTION_MAX=$PREDICTION_MAX"
+    "TF_DSV41_ROWS_CAP=64"
+    "TF_DSV41_BRANCHES=1"
+    "TF_DSV41_BRANCHES_PRIO=side"
+    "TF_DSV41_MHC_DEFER=1"
+    "TF_DSV41_GREEDY_GPU=1"
+    "TF_DSV41_SCHEMA_PROMPT=1"
+    "TF_DSV41_FLOOR_GIB=$FLOOR_GIB"
+    "TF_DSV41_FLOOR_HARD_GIB=$FLOOR_HARD_GIB"
+  )
+  [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
+  _out+=(
+    "TF_DSV41_STALL_EXIT_S=$STALL_EXIT_S"
+    "TF_TP_MAILBOX_MAX_KB=1024"
+    "TF_TP_PLAN_LINK=rdma"
+    "TF_TP_PLAN_PIN=auto"
+    "TF_TP_PLAN_TIMEOUT=$PLAN_TIMEOUT"
+    "TF_TP_ROCE_FAST=1"
+    "TF_TP_ROCE_POLLERS=1"
+    "TF_TP_ROCE_STAGGER_NS=150"
+    "TF_TP_KERNEL_IMAGE=/opt/tensorfold/share/tp_mailbox.fatbin"
+    "TF_DRAIN_S=20"
+    "TF_SSE_KEEPALIVE_S=15"
+    "NCCL_CUMEM_ENABLE=0"
+    "NCCL_CUMEM_HOST_ENABLE=0"
+    "HF_HUB_OFFLINE=$HF_HUB_OFFLINE"
+  )
+  [[ "$VISION" != "1" ]] || _out+=(
+    "TF_DSV41_VISION_ADDR=$VISION_ADDR"
+    "TF_DSV41_VISION_MAX_IMAGES=$VISION_MAX_IMAGES"
+    "TF_DSV41_VISION_MAX_ROWS=$VISION_MAX_ROWS"
+  )
+  [[ -z "$EXPERT_TOPP" ]] || _out+=("TF_DSV41_EXPERT_TOPP=$EXPERT_TOPP")
+  [[ -z "$DRAFT_TEMP_SCALE" ]] || _out+=("TF_DSV41_DRAFT_TEMP_SCALE=$DRAFT_TEMP_SCALE")
+  [[ "$PF_4K" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
+  [[ "$PF_WS_SHARE" != "1" ]] || _out+=("TF_DSV41_PF_WS_SHARE=1")
+  [[ "$GM_GU2" != "1" ]] || _out+=("TF_DSV41_GM_GU2=1")
+  [[ -z "$ROUND_GRAPH_HEAD" ]] || _out+=("TF_DSV41_ROUND_GRAPH_HEAD=$ROUND_GRAPH_HEAD")
+  [[ -z "$DEPTH_JOINT" ]] || _out+=("TF_DSV41_DEPTH_JOINT=$DEPTH_JOINT")
+  [[ -z "$DEPTH_HOST_MS" ]] || _out+=("TF_DSV41_DEPTH_HOST_MS=$DEPTH_HOST_MS")
+  [[ -z "$DEPTH_FAIR" ]] || _out+=("TF_DSV41_DEPTH_FAIR=$DEPTH_FAIR")
+  [[ "$ROCE_CHUNKED_KB" == "0" || -z "$ROCE_CHUNKED_KB" ]] || _out+=("TF_TP_ROCE_CHUNKED_KB=$ROCE_CHUNKED_KB")
+  [[ -z "$ATTN_SPLIT_ROWS" ]] || _out+=("TF_DSV41_ATTN_SPLIT_ROWS=$ATTN_SPLIT_ROWS")
+  [[ -z "$ATTN_SPLIT_SWA_ROWS" ]] || _out+=("TF_DSV41_ATTN_SPLIT_SWA_ROWS=$ATTN_SPLIT_SWA_ROWS")
+  [[ -z "$DRAFT_ATTN_SPLIT_ROWS" ]] || _out+=("TF_DSV41_DRAFT_ATTN_SPLIT_ROWS=$DRAFT_ATTN_SPLIT_ROWS")
+  [[ -z "$DRAFT_CHAIN_CUDA" ]] || _out+=("TF_DSV41_DRAFT_CHAIN_CUDA=$DRAFT_CHAIN_CUDA")
+  [[ -z "$MARGIN_CAL" ]] || _out+=("TF_DSV41_MARGIN_CAL=$MARGIN_CAL")
+  [[ -z "$NUCLEUS" ]] || _out+=("TF_DSV41_NUCLEUS=$NUCLEUS")
+  [[ -z "${DRAFT_PLAIN_STREAMS:-}" ]] || _out+=("TF_DSV41_DRAFT_PLAIN_STREAMS=$DRAFT_PLAIN_STREAMS")
+  [[ -z "${DRAFT_CAPTURE:-}" ]] || _out+=("TF_DSV41_DRAFT_CAPTURE=$DRAFT_CAPTURE")
+  [[ -z "${ADAPT_BYPASS:-}" ]] || _out+=("TF_DSV41_ADAPT_BYPASS=$ADAPT_BYPASS")
+  [[ -z "${TF_DSV41_DIAG:-}" ]] || _out+=("TF_DSV41_DIAG=$TF_DSV41_DIAG")
+  [[ -z "${TF_DSV41_WIN_PROF:-}" ]] || _out+=("TF_DSV41_WIN_PROF=$TF_DSV41_WIN_PROF")
+  [[ -z "${TF_DSV41_PHASES:-}" ]] || _out+=("TF_DSV41_PHASES=$TF_DSV41_PHASES")
+  [[ -z "${TF_DSV41_PROMPT_PROF:-}" ]] || _out+=("TF_DSV41_PROMPT_PROF=$TF_DSV41_PROMPT_PROF")
+  [[ -z "$L2PF_SITE_MASK" ]] || _out+=("TF_DSV41_L2PF_SITE_MASK=$L2PF_SITE_MASK")
+  [[ -z "$L2PF_O_NO_IX" ]] || _out+=("TF_DSV41_L2PF_O_NO_IX=$L2PF_O_NO_IX")
+  [[ -z "$L2PF_F2" ]] || _out+=("TF_DSV41_L2PF_F2=$L2PF_F2")
+  [[ -z "$L2PF_O_MB" ]] || _out+=("TF_DSV41_L2PF_O_MB=$L2PF_O_MB")
+  [[ -z "$L2PF_F_MB" ]] || _out+=("TF_DSV41_L2PF_F_MB=$L2PF_F_MB")
+  [[ -z "$L2PF_X_MB" ]] || _out+=("TF_DSV41_L2PF_X_MB=$L2PF_X_MB")
+  [[ -z "$L2PF_HEAD_MB" ]] || _out+=("TF_DSV41_L2PF_HEAD_MB=$L2PF_HEAD_MB")
+  [[ -z "$L2PF_DELAY_US" ]] || _out+=("TF_DSV41_L2PF_DELAY_US=$L2PF_DELAY_US")
+  [[ -z "$L2PF_ENGRAM_LATE" ]] || _out+=("TF_DSV41_L2PF_ENGRAM_LATE=$L2PF_ENGRAM_LATE")
+  [[ -z "$ENGRAM_WKV_SHARD" ]] || _out+=("TF_DSV41_ENGRAM_WKV_SHARD=$ENGRAM_WKV_SHARD")
+  [[ -z "${PF_TBO:-}" ]] || _out+=("TF_DSV41_PF_TBO=$PF_TBO")
+  [[ -z "$ATTN_SPLIT_P2" ]] || _out+=("TF_DSV41_ATTN_SPLIT_P2=$ATTN_SPLIT_P2")
+  [[ -z "$DENSE_GB10" ]] || _out+=("TF_DSV41_DENSE_GB10=$DENSE_GB10")
+  [[ -z "${DENSE_GB10_MTP:-}" ]] || _out+=("TF_DSV41_DENSE_GB10_MTP=$DENSE_GB10_MTP")
+  [[ -z "${DENSE_PDL:-}" ]] || _out+=("TF_DSV41_DENSE_PDL=$DENSE_PDL")
+  [[ -z "$MHC_SITE_ROWS" ]] || _out+=("TF_DSV41_MHC_SITE_ROWS=$MHC_SITE_ROWS")
+  [[ -z "$DSPARK_WIDTH" ]] || _out+=("TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH")
+  [[ -z "${DSPARK_NARROW:-}" ]] || _out+=("TF_DSV41_DSPARK_NARROW=$DSPARK_NARROW")
+  [[ -z "$DRAFT_ALPHA" ]] || _out+=("TF_DSV41_DRAFT_ALPHA=$DRAFT_ALPHA")
+  [[ -z "$DRAFT_BETA" ]] || _out+=("TF_DSV41_DRAFT_BETA=$DRAFT_BETA")
+  [[ -z "$DRAFT_TOPP" ]] || _out+=("TF_DSV41_DRAFT_TOPP=$DRAFT_TOPP")
+  [[ -z "$PF_DENSE_FP8" ]] || _out+=("TF_DSV41_PF_DENSE_FP8=$PF_DENSE_FP8")
+  [[ -z "$EXACT_MC" ]] || _out+=("TF_DSV41_EXACT_MC=$EXACT_MC")
+  [[ -z "${DEPTH:-}" ]] || _out+=("TF_DSV41_DEPTH=$DEPTH")
+  [[ -z "${DRAFT_DEPTH:-}" ]] || _out+=("TF_DSV41_DRAFT_DEPTH=$DRAFT_DEPTH")
+  [[ -z "${DRAFT_SKIP:-}" ]] || _out+=("TF_DSV41_DRAFT_SKIP=$DRAFT_SKIP")
+  [[ -z "${CODE_ACCEPT:-}" ]] || _out+=("TF_DSV41_CODE_ACCEPT=$CODE_ACCEPT")
+  [[ -z "${TF_DSV41_PROFILE:-}" ]] || _out+=("TF_DSV41_PROFILE=$TF_DSV41_PROFILE")
+  [[ -z "${TF_DSV41_ACCEPT_LOG:-}" ]] || _out+=("TF_DSV41_ACCEPT_LOG=$TF_DSV41_ACCEPT_LOG")
+  [[ -z "${ATTN_PO_DISCARD:-${TF_DSV41_ATTN_PO_DISCARD:-}}" ]] || _out+=("TF_DSV41_ATTN_PO_DISCARD=${ATTN_PO_DISCARD:-$TF_DSV41_ATTN_PO_DISCARD}")
+  [[ -z "${ATTN_SWA_DIRECT:-${TF_DSV41_ATTN_SWA_DIRECT:-}}" ]] || _out+=("TF_DSV41_ATTN_SWA_DIRECT=${ATTN_SWA_DIRECT:-$TF_DSV41_ATTN_SWA_DIRECT}")
+  [[ -z "${ATTN_FUSE_WOA:-${TF_DSV41_ATTN_FUSE_WOA:-}}" ]] || _out+=("TF_DSV41_ATTN_FUSE_WOA=${ATTN_FUSE_WOA:-$TF_DSV41_ATTN_FUSE_WOA}")
+  [[ -z "${L2PF_X_REORDER:-${TF_DSV41_L2PF_X_REORDER:-}}" ]] || _out+=("TF_DSV41_L2PF_X_REORDER=${L2PF_X_REORDER:-$TF_DSV41_L2PF_X_REORDER}")
+  [[ -z "${EMC:-${TF_DSV41_EMC:-}}" ]] && _out+=("TF_DSV41_EMC=0") || _out+=("TF_DSV41_EMC=${EMC:-$TF_DSV41_EMC}")
+  [[ -z "${MARKOV_RESCUE:-${TF_DSV41_MARKOV_RESCUE:-}}" ]] || _out+=("TF_DSV41_MARKOV_RESCUE=${MARKOV_RESCUE:-$TF_DSV41_MARKOV_RESCUE}")
+  [[ -z "${MARKOV_ANCHOR:-${TF_DSV41_MARKOV_ANCHOR:-}}" ]] || _out+=("TF_DSV41_MARKOV_ANCHOR=${MARKOV_ANCHOR:-$TF_DSV41_MARKOV_ANCHOR}")
+  [[ -z "${MARKOV_PARTS:-${TF_DSV41_MARKOV_PARTS:-}}" ]] || _out+=("TF_DSV41_MARKOV_PARTS=${MARKOV_PARTS:-$TF_DSV41_MARKOV_PARTS}")
+  [[ -z "${MARKOV_TAIL:-${TF_DSV41_MARKOV_TAIL:-}}" ]] || _out+=("TF_DSV41_MARKOV_TAIL=${MARKOV_TAIL:-$TF_DSV41_MARKOV_TAIL}")
+  [[ -z "${MARKOV_FULL:-${TF_DSV41_MARKOV_FULL:-}}" ]] || _out+=("TF_DSV41_MARKOV_FULL=${MARKOV_FULL:-$TF_DSV41_MARKOV_FULL}")
+  [[ -z "${DSPARK_W2:-${TF_DSV41_DSPARK_W2:-}}" ]] && _out+=("TF_DSV41_DSPARK_W2=0") || _out+=("TF_DSV41_DSPARK_W2=${DSPARK_W2:-$TF_DSV41_DSPARK_W2}")
+  [[ -z "${DSPARK_W1:-${TF_DSV41_DSPARK_W1:-}}" ]] || _out+=("TF_DSV41_DSPARK_W1=${DSPARK_W1:-$TF_DSV41_DSPARK_W1}")
+  [[ -z "${DSPARK_FORCE_W:-${TF_DSV41_DSPARK_FORCE_W:-}}" ]] || _out+=("TF_DSV41_DSPARK_FORCE_W=${DSPARK_FORCE_W:-$TF_DSV41_DSPARK_FORCE_W}")
+  [[ -z "${DSPARK_EMIT_J:-${TF_DSV41_DSPARK_EMIT_J:-}}" ]] || _out+=("TF_DSV41_DSPARK_EMIT_J=${DSPARK_EMIT_J:-$TF_DSV41_DSPARK_EMIT_J}")
+  [[ -z "${DS_L2PF_MASK:-${TF_DSV41_DS_L2PF_MASK:-}}" ]] && _out+=("TF_DSV41_DS_L2PF_MASK=15") || _out+=("TF_DSV41_DS_L2PF_MASK=${DS_L2PF_MASK:-$TF_DSV41_DS_L2PF_MASK}")
+  [[ -z "${DS_EXPERT_TOPP:-${TF_DSV41_DS_EXPERT_TOPP:-}}" ]] || _out+=("TF_DSV41_DS_EXPERT_TOPP=${DS_EXPERT_TOPP:-$TF_DSV41_DS_EXPERT_TOPP}")
+  [[ -z "${DS_EXPERT_TOPP_MODE:-${TF_DSV41_DS_EXPERT_TOPP_MODE:-}}" ]] || _out+=("TF_DSV41_DS_EXPERT_TOPP_MODE=${DS_EXPERT_TOPP_MODE:-$TF_DSV41_DS_EXPERT_TOPP_MODE}")
+  [[ -z "${DS_DRAFT_NUC:-${TF_DSV41_DS_DRAFT_NUC:-}}" ]] && _out+=("TF_DSV41_DS_DRAFT_NUC=1") || _out+=("TF_DSV41_DS_DRAFT_NUC=${DS_DRAFT_NUC:-$TF_DSV41_DS_DRAFT_NUC}")
+  [[ -z "${DS_COMPACT:-${TF_DSV41_DS_COMPACT:-}}" ]] && _out+=("TF_DSV41_DS_COMPACT=1") || _out+=("TF_DSV41_DS_COMPACT=${DS_COMPACT:-$TF_DSV41_DS_COMPACT}")
+  [[ -z "${ENGRAM_KEEPALIVE_MS:-${TF_DSV41_ENGRAM_KEEPALIVE_MS:-}}" ]] && _out+=("TF_DSV41_ENGRAM_KEEPALIVE_MS=25") || _out+=("TF_DSV41_ENGRAM_KEEPALIVE_MS=${ENGRAM_KEEPALIVE_MS:-$TF_DSV41_ENGRAM_KEEPALIVE_MS}")
+  [[ -z "${BUCKET_VERIFY:-${TF_DSV41_BUCKET_VERIFY:-}}" ]] && _out+=("TF_DSV41_BUCKET_VERIFY=1") || _out+=("TF_DSV41_BUCKET_VERIFY=${BUCKET_VERIFY:-$TF_DSV41_BUCKET_VERIFY}")
+  [[ -z "${MHC_PROJ_DEFER:-${TF_DSV41_MHC_PROJ_DEFER:-}}" ]] && _out+=("TF_DSV41_MHC_PROJ_DEFER=14") || _out+=("TF_DSV41_MHC_PROJ_DEFER=${MHC_PROJ_DEFER:-$TF_DSV41_MHC_PROJ_DEFER}")
+  [[ -z "${MHC_PROJ_MIN_ROWS:-${TF_DSV41_MHC_PROJ_MIN_ROWS:-}}" ]] && _out+=("TF_DSV41_MHC_PROJ_MIN_ROWS=6") || _out+=("TF_DSV41_MHC_PROJ_MIN_ROWS=${MHC_PROJ_MIN_ROWS:-$TF_DSV41_MHC_PROJ_MIN_ROWS}")
+  [[ -z "${MHC_PROJ_SPIN:-${TF_DSV41_MHC_PROJ_SPIN:-}}" ]] || _out+=("TF_DSV41_MHC_PROJ_SPIN=${MHC_PROJ_SPIN:-$TF_DSV41_MHC_PROJ_SPIN}")
+  [[ -z "${NUC_COMPACT:-${TF_DSV41_NUC_COMPACT:-}}" ]] || _out+=("TF_DSV41_NUC_COMPACT=${NUC_COMPACT:-$TF_DSV41_NUC_COMPACT}")
+  [[ -z "${DS_NUC_GAMMA:-${TF_DSV41_DS_NUC_GAMMA:-}}" ]] && _out+=("TF_DSV41_DS_NUC_GAMMA=0.5") || _out+=("TF_DSV41_DS_NUC_GAMMA=${DS_NUC_GAMMA:-$TF_DSV41_DS_NUC_GAMMA}")
+  [[ -z "${DRAFT_ALPHA_TAIL:-${TF_DSV41_DRAFT_ALPHA_TAIL:-}}" ]] || _out+=("TF_DSV41_DRAFT_ALPHA_TAIL=${DRAFT_ALPHA_TAIL:-$TF_DSV41_DRAFT_ALPHA_TAIL}")
+  [[ -z "${DRAFT_BETA_TAIL:-${TF_DSV41_DRAFT_BETA_TAIL:-}}" ]] || _out+=("TF_DSV41_DRAFT_BETA_TAIL=${DRAFT_BETA_TAIL:-$TF_DSV41_DRAFT_BETA_TAIL}")
+  [[ -z "${ROCE_CPU:-${TF_TP_ROCE_CPU:-}}" ]] || _out+=("TF_TP_ROCE_CPU=${ROCE_CPU:-$TF_TP_ROCE_CPU}")
+  [[ -z "${ROCE_BLOCKS:-${TF_TP_ROCE_BLOCKS:-}}" ]] || _out+=("TF_TP_ROCE_BLOCKS=${ROCE_BLOCKS:-$TF_TP_ROCE_BLOCKS}")
+}
+
+# Compatibility stubs for stop.sh (formerly scripts/port.sh)
+port_stop_timeout() { echo "${STOP_TIMEOUT:-30}"; }
+spill_fix_target() { :; }
+spill_fix_owner() { :; }
+spill_fix_container() { :; }
 
 # Colours only on a terminal.
 _c() { [[ -t "$1" ]] && printf '\033[%sm' "$2" || true; }
@@ -254,52 +435,37 @@ warn() { printf '%s[%s] WARN:%s %s\n' "$(_c 2 '1;33')" "$(basename "$0")" "$(_c 
 die()  { printf '%s[%s] ERROR:%s %s\n' "$(_c 2 '1;31')" "$(basename "$0")" "$(_c 2 0)" "$*" >&2; exit 1; }
 
 [[ -z "${HF_TOKEN:-}" ]] || export HF_TOKEN
-ablit_notice() {
-  [[ "$EAQ_V1_1" =~ ^[01]$ ]] || die "EAQ_V1_1 is 0 or 1, not $EAQ_V1_1"
-  [[ "$ABLIT" =~ ^[01]$ ]] || die "ABLIT is 0 or 1, not $ABLIT"
-  [[ "$ABLIT" == 1 ]] || return 0
-  case "$MODEL_ID" in
-    Mia-AiLab/DeepSeek-V4.1-Flash-1017-EAQ-v1-2.9-bpw|Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw) ;;
-    *) die "ABLIT=1 requires the Mia EAQ v1 2.9 bpw checkpoint and its matching $ABLIT_SIDECAR overlay (EAQ_V1_1=0)" ;;
-  esac
-  [[ "$ABLIT_REVISION" =~ ^[0-9a-f]{40}$ ]] || die "ABLIT_REVISION must be a full Hugging Face commit hash"
-  warn "ABLIT=1: $ABLIT_ID is gated. You must have access at https://huggingface.co/$ABLIT_ID (accept its terms while logged in) and use your Hugging Face read token: export HF_TOKEN=hf_... or hf auth login. The token's account must have access to this repository."
-}
-ablit_identity() { if [[ "$ABLIT" == 1 ]]; then echo "1@$ABLIT_REVISION"; else echo 0; fi; }
 hub_dir()         { echo "$HF_CACHE/hub/models--${1//\//--}"; }
-model_cache_dir() { hub_dir "$MODEL_ID"; }
 engram_cache_dir() { hub_dir "$ENGRAM_ID"; }
-# The snapshot this setup serves: the pin, else what refs/main names here.
-snapshot_rev() { local rev=$MODEL_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(model_cache_dir)/refs/main" 2>/dev/null); echo "$rev"; }
-engram_rev()   { local rev=$ENGRAM_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(engram_cache_dir)/refs/main" 2>/dev/null); echo "$rev"; }
-# The checkpoint and the Engram folder as the containers see them (HF_CACHE mounted at /hf on both Sparks).
-model_in_container()  {
-  if [[ "$ABLIT" == 1 ]]; then echo "/hf/$DATA_SUB/checkpoint"
-  else echo "/hf/hub/models--${MODEL_ID//\//--}/snapshots/$(snapshot_rev)"; fi
-}
-engram_in_container() { echo "/hf/hub/models--${ENGRAM_ID//\//--}/snapshots/$(engram_rev)"; }
-# The folder rank 0 serves (prepare.sh): the checkpoint's files linked, with the recipe's chat template.
-served_in_container() { echo "/hf/$DATA_SUB/model"; }
+engram_rev()      { local rev=$ENGRAM_REVISION; [[ -n "$rev" ]] || rev=$(cat "$(engram_cache_dir)/refs/main" 2>/dev/null); echo "$rev"; }
 
-# What scripts/prepare.sh last left ready (start.sh runs it again when this line changes). "+stock-dtypes": an overlay
-# checkpoint prepared before scripts/ablit_stock_dtypes.py gets that step on the next start.
-PREPARED_MARKER="$STATE_DIR/prepared"
-# Every field is quoted (printf %q), so a value holding another field's text cannot shift into it, and the template's
-# sha256 is part of it (a changed model/chat_template.jinja is served only after prepare.sh linked it again). It fails
-# (status 1, a message) when the template cannot be hashed: a state that cannot be computed never reads as ready.
-prepared_state() {
-  local i tpl f
-  tpl=$(sha256sum "$_cfg_root/model/chat_template.jinja" | cut -c1-64) && [[ -n "$tpl" ]] ||
-    die "cannot hash model/chat_template.jinja (sha256sum)"
-  f=("model=$MODEL_ID@$(snapshot_rev)" "engram=$ENGRAM_ID@$(engram_rev)" "image=$(image_ident "$IMAGE")" "kit=$KIT_REF"
-     "w=$(worker_host 1)" "wengram=$WORKER_ENGRAM_DIR" "wcache=$WORKER_CACHE_DIR" "ablit=$ABLIT"
-     "overlay=$( [[ "$ABLIT" == 1 ]] && echo "$ABLIT_ID@$ABLIT_REVISION+stock-dtypes" || echo none)"
-     "hf=$HF_CACHE" "nfs_path=$NFS_PATH" "nfs_volume=$NFS_VOLUME" "template=$tpl")
-  for i in 2 3; do [[ -z "$(worker_host "$i")" ]] || f+=("w$i=$(worker_host "$i")"); done
-  for i in 1 2 3; do f+=("nfs$i=$(wval NFS_SERVER "$i")"); done
-  (export LC_ALL=C; printf '%q ' "${f[@]}"; echo)   # (a subshell: the caller's locale is left as it was)
+model_fingerprint() {
+  if [[ -f "$MODEL_DIR/config.json" && -f "$MODEL_DIR/model.safetensors.index.json" ]]; then
+    sha256sum "$MODEL_DIR/config.json" "$MODEL_DIR/model.safetensors.index.json" | sha256sum | cut -c1-16
+  else
+    echo "missing"
+  fi
 }
-# prepare.sh's last step: computed first and swapped in whole, so a failure leaves the previous marker as it was
+
+PREPARED_MARKER="$STATE_DIR/prepared"
+prepared_state() {
+  local f
+  f=("engine=ashhart/TensorFold@${TF_REF:0:12}"
+     "image=$(image_ident "$IMAGE")"
+     "model=$MODEL_DIR@$(model_fingerprint)"
+     "wmodel=$WORKER_MODEL_DIR"
+     "engram=$ENGRAM_ID@$(engram_rev)"
+     "henrgam=$HEAD_ENGRAM_DIR"
+     "wengram=$WORKER_ENGRAM_DIR"
+     "assets=$ASSETS_DIR"
+     "context=$CONTEXT"
+     "pool=$POOL_TOKENS"
+     "kv_split=$KV_SPLIT"
+     "parallel=$PARALLEL"
+     "drafts=$DRAFTS"
+     "w=$(worker_host 1)")
+  (export LC_ALL=C; printf '%q ' "${f[@]}"; echo)
+}
 write_prepared_marker() {
   local state
   state=$(prepared_state) || return 1
@@ -307,23 +473,15 @@ write_prepared_marker() {
 }
 
 # ---------------------------------------------------------------- API key
-# The API is open on the network by default: anyone who can reach PORT can use the GPUs. API_KEY=1 makes rank 0 require a key
-# (Authorization: Bearer <key>, or x-api-key) on every request but /health, which then answers only {"status": "ok"}. The
-# key lives in API_KEY_FILE (default: $STATE_DIR/api-key, mode 600; start.sh generates one when it is missing) and reaches
-# the container as a read-only file for tensorfold-native's --api-key-file, never in the command line or the environment.
-# The engine rereads that file when it changes, so a new key needs no restart; one key (or "label: key") a line. Clients
-# send the key from `cat $API_KEY_FILE`; tools/ reads it from API_KEY or API_KEY_FILE.
 API_KEY="${API_KEY:-0}"
 API_KEY_FILE="${API_KEY_FILE:-$STATE_DIR/api-key}"
 API_KEY_IN_CONTAINER=/run/secrets/tensorfold-api-key
-# api_key_ensure: create API_KEY_FILE (mode 600, one random key) when it does not exist; never overwrites a file
 api_key_ensure() {
   [[ -e "$API_KEY_FILE" ]] && { [[ "$(stat -c %a "$API_KEY_FILE")" =~ ^[0-7]00$ ]] || chmod 600 "$API_KEY_FILE"; return 0; }
   mkdir -p "$(dirname "$API_KEY_FILE")"
   ( umask 077; python3 -c 'import secrets; print("sk-tf-" + secrets.token_urlsafe(32))' > "$API_KEY_FILE" ) || die "could not write $API_KEY_FILE"
   log "Generated an API key in $API_KEY_FILE (mode 600); clients send it as Authorization: Bearer \$(cat $API_KEY_FILE)"
 }
-# api_header_file: a mode-600 file holding the Authorization header, for curl -H @file (the key stays out of ps)
 api_header_file() {
   local h="$STATE_DIR/curl-auth-header"
   ( umask 077; printf 'Authorization: Bearer %s\n' "$(head -n 1 "$API_KEY_FILE" | sed 's/^[^:]*: *//')" > "$h" ) && echo "$h"

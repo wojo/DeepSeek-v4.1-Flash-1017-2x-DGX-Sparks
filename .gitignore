@@ -1,3 +1,8 @@
 scripts/local.sh
 .env
 __pycache__/
+logs/
+opt-loop/
+handoff_v*.md
+docs/
+runs/

@@ -1,0 +1,34 @@
+diff --git a/zig/src/families/deepseek_v41/names.zig b/zig/src/families/deepseek_v41/names.zig
+index 79b6be97..d6f4d730 100644
+--- a/zig/src/families/deepseek_v41/names.zig
++++ b/zig/src/families/deepseek_v41/names.zig
+@@ -258,7 +258,7 @@ pub const dspark_main_proj = "main_proj";
+ /// Names the text engine never reads: vision tower, image markers, image routing bias, bf16 copies of EXL3 groups.
+ pub fn ignored(name: []const u8, has: anytype) bool {
+     for ([_][]const u8{ "vision.", "aligner.", "image_" }) |p| if (std.mem.startsWith(u8, name, p)) return true;
+-    if (std.mem.endsWith(u8, name, ".ffn.gate.bias_vl")) return true;
++    if (std.mem.endsWith(u8, name, ".ffn.gate.bias_vl") or std.mem.endsWith(u8, name, ".attn.compressor.ape")) return true;
+     if (std.mem.endsWith(u8, name, ".weight")) {
+         var buf: [256]u8 = undefined;
+         const base = name[0 .. name.len - ".weight".len];
+diff --git a/zig/src/families/deepseek_v41/plan.zig b/zig/src/families/deepseek_v41/plan.zig
+index 09084e6f..3fc35af6 100644
+--- a/zig/src/families/deepseek_v41/plan.zig
++++ b/zig/src/families/deepseek_v41/plan.zig
+@@ -338,7 +338,15 @@ pub const Builder = struct {
+         const natives = try b.a.alloc(NativePlan, specs.len);
+         for (specs.items(), natives) |s, *v| {
+             const stem = s.suffix[0 .. s.suffix.len - ".weight".len];
+-            const base = (try b.findDspark(stem, &fb)) orelse return error.MissingTensor;
++            const alt: ?[]const u8 = if (std.mem.eql(u8, stem, "markov_head.embed"))
++                "markov_head.markov_w1"
++            else if (std.mem.eql(u8, stem, "markov_head.head"))
++                "markov_head.markov_w2"
++            else
++                null;
++            const base = (try b.findDspark(stem, &fb)) orelse
++                (if (alt) |a| try b.findDspark(a, &fb) else null) orelse
++                return error.MissingTensor;
+             var nb: [160]u8 = undefined;
+             v.* = try b.native(try std.fmt.bufPrint(&nb, "{s}.weight", .{base}), s);
+         }

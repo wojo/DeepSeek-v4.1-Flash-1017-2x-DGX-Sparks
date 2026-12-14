@@ -1,6 +1,6 @@
-# Optional user service. Copy and configure manually; see docs/systemd.md.
+# Optional user service. Copy to ~/.config/systemd/user/ and set WorkingDirectory to your checkout path.
 [Unit]
-Description=DeepSeek V4.1 Flash TensorFold on two Sparks
+Description=DeepSeek-V4.1-Flash-1214 TensorFold on 2x DGX Sparks
 StartLimitIntervalSec=30min
 StartLimitBurst=3
 

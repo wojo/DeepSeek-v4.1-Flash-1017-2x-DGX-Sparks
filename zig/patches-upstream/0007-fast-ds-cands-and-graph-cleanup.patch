@@ -1,0 +1,332 @@
+From 79cfed2c870e588ccfc5ed013e1a6d30ab4eb71e Mon Sep 17 00:00:00 2001
+From: neon <neon@local>
+Date: Sat, 12 Dec 2026 21:33:57 +0200
+Subject: [PATCH] 0008: parallel 2-stage ds_cands and remove steady-state
+ diagnostic DtoH copies from draft graphs
+
+---
+ zig/kernels/cuda/deepseek_v41/glue.cu         | 101 ++++++++++++++++++
+ zig/src/families/deepseek_v41/dspark_dev.zig  |  34 ++++--
+ .../deepseek_v41/dspark_slots_device.zig      |  17 ++-
+ .../deepseek_v41/kernels_glue_ops.zig         |  28 +++++
+ zig/src/families/deepseek_v41/kernels_ops.zig |   6 ++
+ 5 files changed, 177 insertions(+), 9 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index ad589080..8bb6d60e 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -186,6 +186,107 @@ __global__ void __launch_bounds__(DS_NT) ds_cands_kernel(const float* __restrict
+     }
+ }
+ 
++// Parallel 2-stage exact DSpark candidates (bit-identical to ds_cands_kernel):
++// Stage 1: grid=(parts, rows, 1), block=256 -> emits k unsorted top keys per partition into part_keys.
++// Stage 2: grid=(rows, 1, 1), block=512 -> bitonic-sorts parts*k keys in SMEM and emits exact top k.
++constexpr int DS_PART_NT = 256;
++constexpr int DS_MERGE_MAX = 1024;
++
++extern "C" __global__ void __launch_bounds__(DS_PART_NT)
++dsv41_ds_cands_part(const float* __restrict__ lg, long long ld, int V, int k, int parts,
++                    unsigned long long* __restrict__ part_keys) {
++    __shared__ int hist[256];
++    __shared__ unsigned long long s_prefix, s_mask;
++    __shared__ int s_need, s_done, s_n;
++    const int tid = threadIdx.x;
++    const int part = blockIdx.x;
++    const int r = blockIdx.y;
++    const float* row = lg + (long long)r * ld;
++    const int chunk = (V + parts - 1) / parts;
++    const int c0 = part * chunk;
++    const int c1 = (c0 + chunk < V) ? (c0 + chunk) : V;
++    const int n_part = c1 > c0 ? (c1 - c0) : 0;
++    const int c = n_part < k ? n_part : k;
++    unsigned long long* o = part_keys + ((long long)r * parts + part) * k;
++    if (c == 0) {
++        for (int i = tid; i < k; i += DS_PART_NT) o[i] = 0ull;
++        return;
++    }
++    if (tid == 0) { s_prefix = 0; s_mask = 0; s_need = c; s_done = 0; }
++    __syncthreads();
++    for (int shift = 56; shift >= 0; shift -= 8) {
++        hist[tid] = 0;
++        __syncthreads();
++        const unsigned long long prefix = s_prefix, mask = s_mask;
++        for (int i = c0 + tid; i < c1; i += DS_PART_NT) {
++            const unsigned long long u = ds_key(row[i], i);
++            if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & 255], 1);
++        }
++        __syncthreads();
++        if (tid == 0) {
++            int need = s_need, d = 255;
++            for (; d > 0 && hist[d] < need; --d) need -= hist[d];
++            s_need = need;
++            s_prefix = prefix | ((unsigned long long)d << shift);
++            s_mask = mask | (255ull << shift);
++            s_done = hist[d] == need;
++        }
++        __syncthreads();
++        if (s_done) break;
++    }
++    const unsigned long long prefix = s_prefix, mask = s_mask;
++    if (tid == 0) s_n = 0;
++    __syncthreads();
++    for (int i = c0 + tid; i < c1; i += DS_PART_NT) {
++        const unsigned long long u = ds_key(row[i], i);
++        if ((u & mask) >= prefix) {
++            const int at = atomicAdd(&s_n, 1);
++            if (at < k) o[at] = u;
++        }
++    }
++    for (int i = c + tid; i < k; i += DS_PART_NT) o[i] = 0ull;
++}
++
++extern "C" __global__ void __launch_bounds__(512)
++dsv41_ds_cands_merge(const float* __restrict__ lg, long long ld, int V, int k, int id0, int parts,
++                     const unsigned long long* __restrict__ part_keys, float* __restrict__ out) {
++    __shared__ unsigned long long key_sh[DS_MERGE_MAX];
++    const int tid = threadIdx.x;
++    const int r = blockIdx.x;
++    const float* row = lg + (long long)r * ld;
++    float* o = out + (long long)r * 2 * k;
++    const int total = parts * k;
++    int m = 1;
++    while (m < total) m <<= 1;
++    const unsigned long long* pk = part_keys + (long long)r * total;
++    for (int i = tid; i < m; i += blockDim.x) key_sh[i] = (i < total) ? pk[i] : 0ull;
++    __syncthreads();
++    for (int size = 2; size <= m; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = tid; i < m; i += blockDim.x) {
++                const int j = i ^ stride;
++                if (j > i) {
++                    const bool desc = (i & size) == 0;
++                    const unsigned long long a = key_sh[i], b = key_sh[j];
++                    if (desc ? a < b : a > b) { key_sh[i] = b; key_sh[j] = a; }
++                }
++            }
++            __syncthreads();
++        }
++    }
++    const int c = V < k ? V : k;
++    for (int i = tid; i < k; i += blockDim.x) {
++        if (i < c) {
++            const int col = (int)(0xFFFFFFFFull - (key_sh[i] & 0xFFFFFFFFull));
++            o[i] = row[col];
++            o[k + i] = __int_as_float(id0 + col);
++        } else {
++            o[i] = -__int_as_float(0x7F800000);
++            o[k + i] = __int_as_float(-1);
++        }
++    }
++}
++
+ // pairs[r] = (f64 vals[r], f64 (cols[r] + id0)), a rank's best; one thread a row
+ __global__ void __launch_bounds__(256) pick_pack_kernel(const float* __restrict__ vals, const long long* __restrict__ cols,
+                                                         int n, long long id0, double* __restrict__ pairs) {
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 1678e2a6..1e89f9cb 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -49,6 +49,8 @@ pub const Dev = struct {
+     conf: bool,
+     send: cuda.DeviceBuffer,
+     gathered: cuda.DeviceBuffer,
++    /// 2-stage parallel ds_cands partition keys scratch: [rows_max, 8, k] u64
++    cands_scr: cuda.DeviceBuffer,
+     /// pinned: gathered fp32 [rows_max][W][2 k] region-major, then the head hidden bf16 [rows_max][D]
+     host: cuda.HostBuffer,
+     done: cuda.Event,
+@@ -75,6 +77,8 @@ pub const Dev = struct {
+         errdefer send.free();
+         var gathered = try cuda.DeviceBuffer.alloc(d, pk * W);
+         errdefer gathered.free();
++        var cands_scr = try cuda.DeviceBuffer.alloc(d, rows_max * 8 * k * 8);
++        errdefer cands_scr.free();
+         var host = try cuda.HostBuffer.alloc(d, pk * W + 2 * rows_max * hidden);
+         errdefer host.free();
+         var done = try cuda.Event.init(d, false);
+@@ -98,6 +102,7 @@ pub const Dev = struct {
+             .conf = conf,
+             .send = send,
+             .gathered = gathered,
++            .cands_scr = cands_scr,
+             .host = host,
+             .done = done,
+             .agreement = agreement,
+@@ -124,6 +129,7 @@ pub const Dev = struct {
+         x.cache.deinit();
+         x.send.free();
+         x.gathered.free();
++        x.cands_scr.free();
+         x.host.free();
+         x.done.deinit();
+         x.agreement.deinit();
+@@ -157,16 +163,32 @@ pub const Dev = struct {
+         const ops = r.kernels.others(r.stream);
+         const send = x.send.ptr + at * 2 * k * 4;
+         const dst = x.gathered.ptr + at * 2 * k * 4 * x.world;
+-        try ops.dsCandidates(try r.tensorAddr(logits_t), V, rows, V, k, x.vocab_lo, send);
++        const scr = x.cands_scr.ptr + at * 8 * k * 8;
++        try ops.dsCandidatesFast(try r.tensorAddr(logits_t), V, rows, V, k, x.vocab_lo, scr, send);
+         try x.comm.allGather(send, dst, rows * 2 * k, .f32, r.stream.handle);
+         if (x.chain) |ch| try ch.layout(r, x.gathered.ptr, x.world, rows, k, at, try r.tensorAddr(hid_t));
+-        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + at * 2 * k * 4 * x.world, dst, pk * x.world, r.stream.handle), "cuMemcpyDtoHAsync");
+-        if (x.conf) {
+-            const ho = x.rows_max * 2 * k * 4 * x.world + at * 2 * x.hidden;
+-            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + ho, try r.tensorAddr(hid_t), 2 * rows * x.hidden, r.stream.handle), "cuMemcpyDtoHAsync");
++        // Skip baking 220+ KiB diagnostic DtoH copies into steady-state cached pass graphs when device chain is active.
++        // Check passes (active == .device) keep the copy; Chain check rounds & fallback download explicitly outside the graph.
++        if (x.active != .graphs or x.chain == null or x.chain.?.off) {
++            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + at * 2 * k * 4 * x.world, dst, pk * x.world, r.stream.handle), "cuMemcpyDtoHAsync");
++            if (x.conf) {
++                const ho = x.rows_max * 2 * k * 4 * x.world + at * 2 * x.hidden;
++                try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + ho, try r.tensorAddr(hid_t), 2 * rows * x.hidden, r.stream.handle), "cuMemcpyDtoHAsync");
++            }
+         }
+     }
+ 
++    /// On-demand host download of gathered candidates and head hidden (outside pass graphs, for check/tree/fallback).
++    pub fn downloadHost(x: *Dev, total_rows: usize) !void {
++        const k = x.k;
++        const pk = total_rows * 2 * k * 4 * x.world;
++        try x.d.check(x.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr, x.gathered.ptr, pk, x.stream.handle), "cuMemcpyDtoHAsync");
++        if (x.conf) if (x.chain) |ch| {
++            const ho = x.rows_max * 2 * k * 4 * x.world;
++            try x.d.check(x.d.api.cuMemcpyDtoHAsync_v2(x.host.bytes.ptr + ho, ch.bufs[2].ptr, 2 * total_rows * x.hidden, x.stream.handle), "cuMemcpyDtoHAsync");
++        };
++    }
++
+     /// After the round's launches: one event the host waits on.
+     pub fn mark(x: *Dev) !void {
+         try x.done.record(x.stream);
+@@ -254,7 +276,7 @@ pub const Dev = struct {
+ 
+     /// The device buffers a graphed pass bakes in besides the runner's roles.
+     pub fn words(x: *const Dev, out: []u64) usize {
+-        const w = [_]u64{ x.send.ptr, x.gathered.ptr, @intFromPtr(x.host.bytes.ptr), @intFromPtr(x.stage.bytes.ptr) };
++        const w = [_]u64{ x.send.ptr, x.gathered.ptr, x.cands_scr.ptr, @intFromPtr(x.host.bytes.ptr), @intFromPtr(x.stage.bytes.ptr) };
+         @memcpy(out[0..w.len], &w);
+         var m: usize = w.len;
+         if (x.chain) |ch| for (ch.bufs) |b| {
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 062c1fb5..0c12f0e2 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -219,7 +219,7 @@ pub fn takeDevice(x: *SlotPass, asks: []const iface.Ask) !bool {
+     x.begun_dev = true;
+     x.dstats.device_starts += 1;
+     // the chain after the round's passes (enqueued at the pick), the round's event re-recorded after it
+-    if (try x.launchChain(asks)) try x.dev.?.mark();
++    if (try x.launchChain(asks) or x.dev.?.active == .graphs) try x.dev.?.mark();
+     return true;
+ }
+ 
+@@ -276,14 +276,20 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+ 
+ /// TF_DSV41_DRAFT_CHAIN: the round's chain on the device after its passes, slot order; false: host chain later.
+ pub fn launchChain(x: *SlotPass, asks: []const iface.Ask) !bool {
+-    const ch = (x.dev orelse return false).chain orelse return false;
++    const d = x.dev orelse return false;
++    const ch = d.chain orelse return false;
+     var an: [16]u32 = undefined;
+     var ps: [16]dspark.Params = undefined;
+     for (x.order[0..asks.len], 0..) |i, j| {
+         an[j] = asks[i].anchor;
+         ps[j] = asks[i].params;
+     }
+-    return ch.launch(x.f.runner, x.f.cfg, x.f.widths, x.f.opts, an[0..asks.len], ps[0..asks.len]);
++    const launched = try ch.launch(x.f.runner, x.f.cfg, x.f.widths, x.f.opts, an[0..asks.len], ps[0..asks.len]);
++    // On-demand diagnostic DtoH download ONLY during the first 8 chain-check rounds (outside pass graphs!).
++    if (d.active == .graphs and (!launched or ch.stats.rounds <= dsd.Chain.check_rounds)) {
++        try d.downloadHost(asks.len * x.f.cfg.dspark_block);
++    }
++    return launched;
+ }
+ 
+ /// The round's results: the event waited for, each group's candidates unpacked, each slot's chain.
+@@ -343,6 +349,11 @@ pub fn chainResults(x: *SlotPass, ch: *dsd.Chain, asks: []const iface.Ask, out:
+     // the first rounds: the host's chain over the same candidates too (a near tie may differ by fp32 order)
+     const checking = ch.stats.rounds <= dsd.Chain.check_rounds;
+     const D: usize = x.f.cfg.hidden;
++    if (trees and !checking and x.dev.?.active == .graphs) {
++        try x.dev.?.downloadHost(b.n * n);
++        try x.dev.?.mark();
++        try x.dev.?.wait();
++    }
+     if (trees or checking) for (b.groups[0..b.ng]) |g| {
+         const at = g[0] * n;
+         try x.dev.?.unpack((g[1] - g[0]) * n, at, x.f.cfg.vocab, x.cand[at * c ..], x.cval[at * c ..], if (checking and x.one.conf != null) x.hid[at * D ..] else null);
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 76d1a1f6..a1f99475 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -92,6 +92,34 @@ pub fn dsCandidates(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize,
+     try o.go(f, .{ rows, 1, 1 }, 1024, 0, null, &a);
+ }
+ 
++/// Parallel 2-stage DSpark candidates (parts=8 -> 40 CTAs at C=1, bit-identical to dsCandidates).
++pub fn dsCandidatesFast(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize, id0: u32, scratch: u64, out: u64) !void {
++    const fp = o.f.ds_cands_part orelse return dsCandidates(o, lg, ld, rows, V, k, id0, out);
++    const fm = o.f.ds_cands_merge orelse return dsCandidates(o, lg, ld, rows, V, k, id0, out);
++    if (k < 1 or k > glue.ds_cands_max or V < 1) return error.Shape;
++    if (rows == 0) return;
++    const parts: usize = 8;
++    if (V < 4096 or parts * k > 1024 or scratch == 0) return dsCandidates(o, lg, ld, rows, V, k, id0, out);
++    var a1: cuda.Args = .{};
++    a1.add(lg);
++    a1.add(@as(i64, @intCast(ld)));
++    a1.add(@as(i32, @intCast(V)));
++    a1.add(@as(i32, @intCast(k)));
++    a1.add(@as(i32, @intCast(parts)));
++    a1.add(scratch);
++    try o.go(fp, .{ parts, rows, 1 }, 256, 0, null, &a1);
++    var a2: cuda.Args = .{};
++    a2.add(lg);
++    a2.add(@as(i64, @intCast(ld)));
++    a2.add(@as(i32, @intCast(V)));
++    a2.add(@as(i32, @intCast(k)));
++    a2.add(@as(i32, @intCast(id0)));
++    a2.add(@as(i32, @intCast(parts)));
++    a2.add(scratch);
++    a2.add(out);
++    try o.go(fm, .{ rows, 1, 1 }, 512, 0, null, &a2);
++}
++
+ /// DSpark's one-slot statics from the device pick `pick` into "w.ds.i64" / "w.ds.i32" at offsets `off`.
+ pub fn dsStage(o: Ops, pick: u64, nw: usize, s64: u64, s32: u64, n: usize, W: usize, ring: usize, valid: u64, noise: u32, off: [6]i64) !void {
+     const f = o.f.ds_stage orelse return error.Unsupported;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 70c1004b..0f4a0ab2 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -54,6 +54,9 @@ pub const Functions = struct {
+     glue: [10]cuda.Function, // glue.syms order
+     /// glue.cu's DSpark candidates (TF_DSV41_DRAFT_GRAPHS); null in a fatbin built before it (the host's candidates)
+     ds_cands: ?cuda.Function = null,
++    /// glue.cu's parallel 2-stage DSpark candidates (bit-identical to ds_cands)
++    ds_cands_part: ?cuda.Function = null,
++    ds_cands_merge: ?cuda.Function = null,
+     /// glue.cu's device pick (TF_DSV41_GREEDY_GPU); null in a fatbin built before it (the pairs merged on the host)
+     pick_pack: ?cuda.Function = null,
+     pick_merge: ?cuda.Function = null,
+@@ -121,6 +124,8 @@ pub const Functions = struct {
+         f.kv_hist = kvsplit.histFns(m_kv) catch null;
+         inline for (glue.syms, 0..) |name, i| f.glue[i] = try m_glue.function(name);
+         f.ds_cands = m_glue.function(glue.ds_cands_sym) catch null;
++        f.ds_cands_part = m_glue.function("dsv41_ds_cands_part") catch null;
++        f.ds_cands_merge = m_glue.function("dsv41_ds_cands_merge") catch null;
+         f.pick_pack = m_glue.function(glue.pick_pack_sym) catch null;
+         f.pick_merge = m_glue.function(glue.pick_merge_sym) catch null;
+         f.ds_stage = m_glue.function(glue.ds_stage_sym) catch null;
+@@ -545,6 +550,7 @@ pub const Ops = struct {
+     pub const kitLogits = glue_ops.kitLogits;
+     pub const positions = glue_ops.positions;
+     pub const dsCandidates = glue_ops.dsCandidates;
++    pub const dsCandidatesFast = glue_ops.dsCandidatesFast;
+     pub const dsStage = glue_ops.dsStage;
+     pub const dsAcceptRows = glue_ops.dsAcceptRows;
+     pub const dsStageRows = glue_ops.dsStageRows;
+-- 
+2.43.0
+

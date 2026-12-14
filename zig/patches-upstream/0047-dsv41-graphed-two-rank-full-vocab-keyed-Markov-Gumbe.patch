@@ -1,0 +1,1380 @@
+From 5cc5c14b46698905adb8f3caafc6c644869d0ac5 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 02:09:27 +0200
+Subject: [PATCH 47/50] dsv41: graphed two-rank full-vocab keyed Markov-Gumbel
+ chain (FULL3/FULL5, TF_DSV41_MARKOV_FULL)
+
+---
+ zig/kernels/cuda/deepseek_v41/glue.cu         |  82 +++++
+ zig/kernels/cuda/deepseek_v41/sampling.cu     | 288 ++++++++++++++++++
+ zig/src/families/deepseek_v41/dspark_dev.zig  | 170 ++++++++++-
+ .../deepseek_v41/dspark_gpu_device.zig        |   2 +-
+ zig/src/families/deepseek_v41/dspark_rows.zig |  35 +++
+ .../families/deepseek_v41/dspark_slots.zig    |  27 +-
+ .../deepseek_v41/dspark_slots_device.zig      | 152 ++++++++-
+ zig/src/families/deepseek_v41/forward.zig     |   5 +-
+ .../deepseek_v41/kernels_glue_ops.zig         |  24 ++
+ zig/src/families/deepseek_v41/kernels_ops.zig |   3 +
+ .../families/deepseek_v41/sampling_gpu.zig    |  18 +-
+ .../deepseek_v41/sampling_kernels.zig         |  93 ++++++
+ .../families/deepseek_v41/serve_engine.zig    |   3 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 14 files changed, 871 insertions(+), 32 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 62878613..7b311f5d 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -361,6 +361,88 @@ dsv41_ds_markov_anchor_scores(const float* __restrict__ lg, long long ld, int V,
+     }
+ }
+ 
++// Generalized full-vocab Markov scoring for ANY draft step step_i in [0, width) across S <= 4 slots (0048/0049 FULL3/FULL5).
++// Reads W2[cid, 256] (33.1 MB) once per step across all active slots via coalesced uint4 loads, writing scores[s * V + col] into L2.
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_markov_scores_full(const float* __restrict__ lg, long long ld, int V, int id0,
++                            int n_slots, int width, int step_i, int vocab,
++                            const long long* __restrict__ row_ids,
++                            const int* __restrict__ prev_toks,
++                            const unsigned short* __restrict__ w1,
++                            const unsigned short* __restrict__ w2,
++                            int R_mk, float alpha, float beta,
++                            float* __restrict__ out_scores) {
++    __shared__ float s_w1[4][256];
++    __shared__ int s_valid[4];
++
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int slots_use = n_slots < 4 ? n_slots : 4;
++
++    for (int s = 0; s < slots_use; ++s) {
++        const long long prev = (step_i == 0)
++            ? row_ids[(long long)s * width]
++            : (long long)prev_toks[(long long)s * width + (step_i - 1)];
++        const bool ok = (prev >= 0 && prev < (long long)vocab);
++        if (tid == 0) s_valid[s] = ok ? 1 : 0;
++        if (ok && R_mk <= 256) {
++            const unsigned short* w1row = w1 + prev * R_mk;
++            if (tid < R_mk) s_w1[s][tid] = __uint_as_float((unsigned int)w1row[tid] << 16);
++        }
++    }
++    __syncthreads();
++
++    const int col = blockIdx.x * 8 + warp;
++    if (col >= V) return;
++    const int cid = id0 + col;
++    const bool cid_ok = (cid >= 0 && cid < vocab);
++    const unsigned short* w2row = cid_ok ? (w2 + (long long)cid * R_mk) : nullptr;
++
++    if (R_mk == 256 && cid_ok) {
++        float w2r[8];
++        const uint4 v4 = *reinterpret_cast<const uint4*>(w2row + lane * 8);
++        const unsigned short* h8 = reinterpret_cast<const unsigned short*>(&v4);
++#pragma unroll
++        for (int q = 0; q < 8; ++q) w2r[q] = __uint_as_float((unsigned int)h8[q] << 16);
++        const int br = lane * 8;
++        for (int s = 0; s < slots_use; ++s) {
++            const float base = lg[((long long)s * width + step_i) * ld + col];
++            if (!s_valid[s]) {
++                if (lane == 0) out_scores[(long long)s * V + col] = base;
++                continue;
++            }
++            float acc = 0.f;
++#pragma unroll
++            for (int q = 0; q < 8; ++q) acc += s_w1[s][br + q] * w2r[q];
++            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
++            if (lane == 0) {
++                out_scores[(long long)s * V + col] = (alpha == 1.0f && beta == 1.0f) ? (base + acc) : (alpha * base + beta * acc);
++            }
++        }
++    } else {
++        for (int s = 0; s < slots_use; ++s) {
++            const float base = lg[((long long)s * width + step_i) * ld + col];
++            if (!s_valid[s] || !cid_ok) {
++                if (lane == 0) out_scores[(long long)s * V + col] = base;
++                continue;
++            }
++            const long long prev = (step_i == 0)
++                ? row_ids[(long long)s * width]
++                : (long long)prev_toks[(long long)s * width + (step_i - 1)];
++            const unsigned short* w1row = w1 + prev * R_mk;
++            float acc = 0.f;
++            for (int j = lane; j < R_mk; j += 32) {
++                acc += __uint_as_float((unsigned int)w1row[j] << 16) * __uint_as_float((unsigned int)w2row[j] << 16);
++            }
++            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
++            if (lane == 0) {
++                out_scores[(long long)s * V + col] = (alpha == 1.0f && beta == 1.0f) ? (base + acc) : (alpha * base + beta * acc);
++            }
++        }
++    }
++}
++
+ // Parallel Stage-1 partition top-k reading pre-scored full-vocab anchor_scores on (r % width == 0), base logits on tail rows.
+ extern "C" __global__ void __launch_bounds__(DS_PART_NT)
+ dsv41_ds_cands_part_anchor(const float* __restrict__ lg, long long ld, int V, int k, int parts,
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index c66b1e4b..b59043fb 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -2476,3 +2476,291 @@ dsv41_draft_chain_search(const float* __restrict__ gathered, const float* __rest
+         prev = s_prev;
+     }
+ }
++
++
++// =================================================================================================
++// Graphed Two-Rank Full-Vocab Keyed Markov-Gumbel Chain (FULL3 / FULL5, Variant A, 0048/0049)
++// Runs inside captured DSpark pass on both TP ranks with exact one-first warp-Top2 gb_beneath pruning.
++// =================================================================================================
++
++namespace dsv41_sampling_gpu {
++
++struct GumbelTop2 {
++    GumbelPair p[2];
++};
++
++struct FullSlotParam {
++    unsigned long long seed; // already masked to 63 bits matching draft/dspark.zig::Params.of()
++    double temp;             // effective draft temperature (target_temp * draft_temp_scale)
++    int sampled;
++    int _pad;
++};
++
++__device__ __forceinline__ void gb_top2_insert(double& s0, unsigned long long& k0, bool& h0,
++                                               double& s1, unsigned long long& k1, bool& h1,
++                                               double vsc, unsigned long long vkey, bool vhas) {
++    if (!vhas) return;
++    if ((h0 && vkey == k0) || (h1 && vkey == k1)) return;
++    if (gb_better(vsc, vkey, true, s0, k0, h0)) {
++        s1 = s0; k1 = k0; h1 = h0;
++        s0 = vsc; k0 = vkey; h0 = true;
++    } else if (gb_better(vsc, vkey, true, s1, k1, h1)) {
++        s1 = vsc; k1 = vkey; h1 = true;
++    }
++}
++
++}  // namespace dsv41_sampling_gpu
++
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_gumbel_top2_chunk(const float* __restrict__ scores, int V, int chunk, int id0,
++                           int width, int step_i,
++                           const long long* __restrict__ row_pos,
++                           const dsv41_sampling_gpu::FullSlotParam* __restrict__ sparams,
++                           dsv41_sampling_gpu::GumbelTop2* __restrict__ part) {
++    using namespace dsv41_sampling_gpu;
++    __shared__ double s_s0[8], s_s1[8];
++    __shared__ unsigned long long s_k0[8], s_k1[8];
++    __shared__ int s_h0[8], s_h1[8];
++
++    const int s = blockIdx.y;
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const FullSlotParam pr = sparams[s];
++    const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++    const unsigned long long draw_pos = (unsigned long long)(row_pos[(long long)s * width + step_i] + 1LL);
++    const unsigned long long base = gb_key_base(pr.seed, draw_pos);
++
++    const float* row = scores + (long long)s * V;
++    const int c0 = blockIdx.x * chunk;
++    const int c1 = min(V, c0 + chunk);
++
++    const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++    double b0_sc = neg_inf, b1_sc = neg_inf;
++    unsigned long long b0_k = 0ull, b1_k = 0ull;
++    bool b0_h = false, b1_h = false;
++
++    if (!pr.sampled) {
++        for (int c = c0 + tid; c < c1; c += 256) {
++            const float vf = row[c];
++            const unsigned int id = (unsigned int)(id0 + c);
++            const double sc = (double)vf;
++            const unsigned long long k = gb_logit_key(vf, id);
++            gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, k, true);
++        }
++    } else if (chunk <= 8 * 256) {
++        const int nslots = (chunk + 255) / 256;
++        float vals[8];
++        unsigned int mask = 0u;
++        int topA = -1;
++        double maxA = neg_inf;
++        for (int sl = 0; sl < nslots; ++sl) {
++            const int c = c0 + tid + sl * 256;
++            if (c < c1) {
++                const float vf = row[c];
++                vals[sl] = vf;
++                mask |= (1u << sl);
++                const double x = (double)vf / tt;
++                if (topA < 0 || x > maxA) {
++                    maxA = x;
++                    topA = sl;
++                }
++            }
++        }
++        if (topA >= 0) {
++            const int c = c0 + tid + topA * 256;
++            const float vf = vals[topA];
++            const double x = (double)vf / tt;
++            const unsigned int id = (unsigned int)(id0 + c);
++            const double sc = x - log(-log(gb_uniform(base, (unsigned long long)id)));
++            const unsigned long long k = gb_logit_key(vf, id);
++            gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, k, true);
++        }
++        // Warp-wide Top-2 over the 32 distinct-ID seeded candidates -> guaranteed <= true chunk 2nd-best.
++        double w0_sc = b0_sc, w1_sc = b1_sc;
++        unsigned long long w0_k = b0_k, w1_k = b1_k;
++        bool w0_h = b0_h, w1_h = b1_h;
++        for (int o = 16; o > 0; o >>= 1) {
++            const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, w0_sc, o);
++            const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, w0_k, o);
++            const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)w0_h, o) != 0);
++            const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, w1_sc, o);
++            const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, w1_k, o);
++            const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)w1_h, o) != 0);
++            gb_top2_insert(w0_sc, w0_k, w0_h, w1_sc, w1_k, w1_h, o0_sc, o0_k, o0_h);
++            gb_top2_insert(w0_sc, w0_k, w0_h, w1_sc, w1_k, w1_h, o1_sc, o1_k, o1_h);
++        }
++        const bool has_thresh2 = w1_h;
++        const double thresh2 = w1_sc;
++
++        for (int sl = 0; sl < nslots; ++sl) {
++            if (!(mask & (1u << sl)) || sl == topA) continue;
++            const int c = c0 + tid + sl * 256;
++            const float vf = vals[sl];
++            const double x = (double)vf / tt;
++            const unsigned int id = (unsigned int)(id0 + c);
++            const double u = gb_uniform(base, (unsigned long long)id);
++            const bool have_b = has_thresh2 || b1_h;
++            const double bound2 = (has_thresh2 && b1_h) ? (b1_sc > thresh2 ? b1_sc : thresh2) : (b1_h ? b1_sc : thresh2);
++            if (have_b && gb_beneath(bound2 - x, u, x, bound2)) continue;
++            const double sc = x - log(-log(u));
++            const unsigned long long k = gb_logit_key(vf, id);
++            gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, k, true);
++        }
++    } else {
++        for (int c = c0 + tid; c < c1; c += 256) {
++            const float vf = row[c];
++            const double x = (double)vf / tt;
++            const unsigned int id = (unsigned int)(id0 + c);
++            const double u = gb_uniform(base, (unsigned long long)id);
++            if (b1_h && gb_beneath(b1_sc - x, u, x, b1_sc)) continue;
++            const double sc = x - log(-log(u));
++            const unsigned long long k = gb_logit_key(vf, id);
++            gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, sc, k, true);
++        }
++    }
++
++    for (int o = 16; o > 0; o >>= 1) {
++        const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, b0_sc, o);
++        const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, b0_k, o);
++        const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)b0_h, o) != 0);
++        const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, b1_sc, o);
++        const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, b1_k, o);
++        const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)b1_h, o) != 0);
++        gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, o0_sc, o0_k, o0_h);
++        gb_top2_insert(b0_sc, b0_k, b0_h, b1_sc, b1_k, b1_h, o1_sc, o1_k, o1_h);
++    }
++    if (lane == 0) {
++        s_s0[warp] = b0_sc; s_k0[warp] = b0_k; s_h0[warp] = b0_h ? 1 : 0;
++        s_s1[warp] = b1_sc; s_k1[warp] = b1_k; s_h1[warp] = b1_h ? 1 : 0;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        double r0_sc = (lane < 8) ? s_s0[lane] : neg_inf;
++        unsigned long long r0_k = (lane < 8) ? s_k0[lane] : 0ull;
++        bool r0_h = (lane < 8) ? (s_h0[lane] != 0) : false;
++        double r1_sc = (lane < 8) ? s_s1[lane] : neg_inf;
++        unsigned long long r1_k = (lane < 8) ? s_k1[lane] : 0ull;
++        bool r1_h = (lane < 8) ? (s_h1[lane] != 0) : false;
++        for (int o = 16; o > 0; o >>= 1) {
++            const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, r0_sc, o);
++            const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, r0_k, o);
++            const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)r0_h, o) != 0);
++            const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, r1_sc, o);
++            const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, r1_k, o);
++            const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)r1_h, o) != 0);
++            gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, o0_sc, o0_k, o0_h);
++            gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, o1_sc, o1_k, o1_h);
++        }
++        if (lane == 0) {
++            GumbelTop2 out;
++            out.p[0].score = r0_h ? r0_sc : neg_inf;
++            out.p[0].key   = r0_h ? r0_k : 0ull;
++            out.p[1].score = r1_h ? r1_sc : neg_inf;
++            out.p[1].key   = r1_h ? r1_k : 0ull;
++            part[(long long)s * gridDim.x + blockIdx.x] = out;
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_ds_gumbel_top2_fin(const dsv41_sampling_gpu::GumbelTop2* __restrict__ part, int chunks, int S,
++                         dsv41_sampling_gpu::GumbelTop2* __restrict__ out) {
++    using namespace dsv41_sampling_gpu;
++    const int s = blockIdx.x;
++    if (s >= S) return;
++    const int lane = threadIdx.x & 31;
++    const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++    double r0_sc = neg_inf, r1_sc = neg_inf;
++    unsigned long long r0_k = 0ull, r1_k = 0ull;
++    bool r0_h = false, r1_h = false;
++    for (int j = lane; j < chunks; j += 32) {
++        const GumbelTop2 g = part[(long long)s * chunks + j];
++        gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, g.p[0].score, g.p[0].key, g.p[0].key != 0ull);
++        gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, g.p[1].score, g.p[1].key, g.p[1].key != 0ull);
++    }
++    for (int o = 16; o > 0; o >>= 1) {
++        const double o0_sc = __shfl_xor_sync(0xFFFFFFFFu, r0_sc, o);
++        const unsigned long long o0_k = __shfl_xor_sync(0xFFFFFFFFu, r0_k, o);
++        const bool o0_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)r0_h, o) != 0);
++        const double o1_sc = __shfl_xor_sync(0xFFFFFFFFu, r1_sc, o);
++        const unsigned long long o1_k = __shfl_xor_sync(0xFFFFFFFFu, r1_k, o);
++        const bool o1_h = (__shfl_xor_sync(0xFFFFFFFFu, (int)r1_h, o) != 0);
++        gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, o0_sc, o0_k, o0_h);
++        gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, o1_sc, o1_k, o1_h);
++    }
++    if (lane == 0) {
++        GumbelTop2 res;
++        res.p[0].score = r0_h ? r0_sc : neg_inf; res.p[0].key = r0_h ? r0_k : 0ull;
++        res.p[1].score = r1_h ? r1_sc : neg_inf; res.p[1].key = r1_h ? r1_k : 0ull;
++        out[s] = res;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_ds_gumbel_top2_merge(const dsv41_sampling_gpu::GumbelTop2* __restrict__ gathered, int W, int S, int width, int step_i,
++                           const dsv41_sampling_gpu::FullSlotParam* __restrict__ sparams,
++                           int* __restrict__ out_tok, float* __restrict__ out_margin) {
++    using namespace dsv41_sampling_gpu;
++    const int s = threadIdx.x;
++    if (s >= S) return;
++    const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++    double r0_sc = neg_inf, r1_sc = neg_inf;
++    unsigned long long r0_k = 0ull, r1_k = 0ull;
++    bool r0_h = false, r1_h = false;
++    for (int w = 0; w < W; ++w) {
++        const GumbelTop2 g = gathered[(long long)w * S + s];
++        gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, g.p[0].score, g.p[0].key, g.p[0].key != 0ull);
++        gb_top2_insert(r0_sc, r0_k, r0_h, r1_sc, r1_k, r1_h, g.p[1].score, g.p[1].key, g.p[1].key != 0ull);
++    }
++    const int tok = r0_h ? (int)(0xFFFFFFFFull - (r0_k & 0xFFFFFFFFull)) : 0;
++    out_tok[(long long)s * width + step_i] = tok;
++    if (out_margin) {
++        float mg = -1.f;
++        if (sparams[s].sampled) {
++            if (!r1_h) mg = 20.f;
++            else {
++                const double m = r0_sc - r1_sc;
++                mg = (m > 20.0) ? 20.f : ((m < 0.0) ? 0.f : (float)m);
++            }
++        }
++        out_margin[(long long)s * width + step_i] = mg;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_ds_conf_finalize(const unsigned short* __restrict__ hid, const float* __restrict__ cw,
++                       const unsigned short* __restrict__ w1,
++                       const long long* __restrict__ row_ids, const int* __restrict__ out_tok,
++                       int D, int R_mk, int S, int width, int vocab,
++                       float* __restrict__ out_conf) {
++    using namespace dsv41_sampling_gpu;
++    __shared__ float s_red[8];
++    const int row = blockIdx.x;
++    const int s = row / width;
++    const int i = row - s * width;
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    if (s >= S) return;
++    const unsigned short* hrow = hid + (long long)row * D;
++    float sum = 0.f;
++    for (int t = tid; t < D; t += 256) {
++        sum += gb_bf16_to_f32(hrow[t]) * cw[t];
++    }
++    const long long prev = (i == 0) ? row_ids[(long long)s * width] : (long long)out_tok[(long long)s * width + (i - 1)];
++    if (prev >= 0 && prev < (long long)vocab) {
++        const unsigned short* w1row = w1 + prev * R_mk;
++        for (int r = tid; r < R_mk; r += 256) {
++            sum += gb_bf16_to_f32(w1row[r]) * cw[D + r];
++        }
++    }
++    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, o);
++    if (lane == 0) s_red[warp] = sum;
++    __syncthreads();
++    if (tid == 0) {
++        float tot = 0.f;
++        for (int w = 0; w < 8; ++w) tot += s_red[w];
++        out_conf[row] = (float)(1.0 / (1.0 + exp(-(double)tot)));
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index e9f6e359..c8489d2d 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -60,6 +60,19 @@ pub const Dev = struct {
+     mk_parts: usize = 8,
+     mk_anchor: u8 = 2,
+     mk_tail: usize = 512,
++    /// TF_DSV41_MARKOV_FULL: 0=off, 1=FULL3 (width<=3), 2=FULL3+FULL5 (width<=5, default 2)
++    mk_full: u8 = 2,
++    /// Graphed two-rank full-vocab keyed Markov-Gumbel scratch (symmetric on both TP ranks, ~10 KiB)
++    full_fns: ?dk.sampling.Functions = null,
++    full_params: ?cuda.DeviceBuffer = null,
++    full_params_host: ?cuda.HostBuffer = null,
++    full_part: ?cuda.DeviceBuffer = null,
++    full_local: ?cuda.DeviceBuffer = null,
++    full_gath: ?cuda.DeviceBuffer = null,
++    full_out: ?cuda.DeviceBuffer = null,
++    full_host: ?cuda.HostBuffer = null,
++    full_tree_off: bool = true,
++    full_logged: bool = false,
+     /// pinned: gathered fp32 [rows_max][W][2 k] region-major, then the head hidden bf16 [rows_max][D]
+     host: cuda.HostBuffer,
+     done: cuda.Event,
+@@ -72,7 +85,7 @@ pub const Dev = struct {
+     regions: usize,
+     checked: u32 = 0,
+     mismatches: u64 = 0,
+-    stats: struct { passes: u64 = 0, graphed: u64 = 0 } = .{},
++    stats: struct { passes: u64 = 0, graphed: u64 = 0, full_passes: u64 = 0 } = .{},
+     /// TF_DSV41_DRAFT_CHAIN=1: the chain on the device (Chain); null: the host's
+     chain: ?*Chain = null,
+ 
+@@ -105,13 +118,19 @@ pub const Dev = struct {
+             const capped = @min(@as(usize, tk), @min(mk_parts * k, 1024 / W));
+             break :blk capped;
+         };
++        const mk_full_req: u8 = blk: {
++            if (!rescue_master or dk.sampling.Functions.emcEnabled() or W != 2) break :blk 0;
++            const mf = @import("sys").environment.read(u32, "TF_DSV41_MARKOV_FULL", 2) catch 2;
++            break :blk if (mf <= 2) @intCast(mf) else 2;
++        };
++        const full_tree_off: bool = (@import("sys").environment.read(u32, "TF_DSV41_TREE", 0) catch 0) <= 1;
+         var send = try cuda.DeviceBuffer.alloc(d, pk);
+         errdefer send.free();
+         var gathered = try cuda.DeviceBuffer.alloc(d, pk * W);
+         errdefer gathered.free();
+         var cands_scr = try cuda.DeviceBuffer.alloc(d, rows_max * mk_parts * k * 8);
+         errdefer cands_scr.free();
+-        var anchor_scores: ?cuda.DeviceBuffer = if (mk_anchor == 2) try cuda.DeviceBuffer.alloc(d, 4 * 65536 * 4) else null;
++        var anchor_scores: ?cuda.DeviceBuffer = if (mk_anchor == 2 or mk_full_req > 0) try cuda.DeviceBuffer.alloc(d, 4 * 65536 * 4) else null;
+         errdefer if (anchor_scores) |*b| b.free();
+         var tail_send: ?cuda.DeviceBuffer = if (mk_tail > 0) try cuda.DeviceBuffer.alloc(d, rows_max * 2 * mk_tail * 4) else null;
+         errdefer if (tail_send) |*b| b.free();
+@@ -147,6 +166,8 @@ pub const Dev = struct {
+             .mk_parts = mk_parts,
+             .mk_anchor = mk_anchor,
+             .mk_tail = mk_tail,
++            .mk_full = mk_full_req,
++            .full_tree_off = full_tree_off,
+             .host = host,
+             .done = done,
+             .agreement = agreement,
+@@ -162,14 +183,55 @@ pub const Dev = struct {
+         x.cache.room = graphs.room;
+         x.cache.meter = graphs.meter;
+         x.cache.name = "draft passes";
+-        std.log.scoped(.dsv41).info("draft graphs: {t} (candidates on the device, first {d} passes checked; markov anchor={d} parts={d} tail_k={d})", .{ want, check_passes, mk_anchor, mk_parts, mk_tail });
++        std.log.scoped(.dsv41).info("draft graphs: {t} (candidates on the device, first {d} passes checked; markov anchor={d} parts={d} tail_k={d} full_req={d})", .{ want, check_passes, mk_anchor, mk_parts, mk_tail, x.mk_full });
+         return x;
+     }
+ 
++    /// Symmetric across-rank initialization of FULL3/FULL5 full-vocab Markov-Gumbel chain scratch & kernels.
++    pub fn initFull(x: *Dev, has_mk_full_kernel: bool) !void {
++        var fns_loaded: ?dk.sampling.Functions = null;
++        errdefer if (fns_loaded) |*f| f.unload();
++        var local_ok = (x.mk_full > 0 and x.world == 2 and x.full_tree_off and has_mk_full_kernel and dk.sampling.available and !dk.sampling.Functions.emcEnabled());
++        if (local_ok) {
++            if (dk.sampling.Functions.load(x.d)) |fns_val| {
++                var fns = fns_val;
++                if (fns.full_chain != null) {
++                    fns_loaded = fns;
++                } else {
++                    fns.unload();
++                    local_ok = false;
++                }
++            } else |_| {
++                local_ok = false;
++            }
++        }
++        const ag = x.agreement.agree();
++        const all_ok = try ag.all(ag.ctx, local_ok);
++        if (!all_ok) {
++            if (fns_loaded) |*f| f.unload();
++            x.mk_full = 0;
++            if (x.comm.rank() == 0) std.log.scoped(.dsv41).info("draft full: disabled (local_ok={}, has_kernel={}, tree_off={})", .{ local_ok, has_mk_full_kernel, x.full_tree_off });
++            return;
++        }
++        x.full_fns = fns_loaded;
++        fns_loaded = null;
++        if (x.anchor_scores == null) x.anchor_scores = try cuda.DeviceBuffer.alloc(x.d, 4 * 65536 * 4);
++        x.full_params = try cuda.DeviceBuffer.alloc(x.d, 256);
++        x.full_params_host = try cuda.HostBuffer.alloc(x.d, 256);
++        x.full_part = try cuda.DeviceBuffer.alloc(x.d, 4 * 128 * 32);
++        x.full_local = try cuda.DeviceBuffer.alloc(x.d, 256);
++        x.full_gath = try cuda.DeviceBuffer.alloc(x.d, x.world * 256);
++        x.full_out = try cuda.DeviceBuffer.alloc(x.d, 256);
++        x.full_host = try cuda.HostBuffer.alloc(x.d, 256);
++        if (x.comm.rank() == 0) {
++            std.log.scoped(.dsv41).info("draft full: enabled symmetrically across {d} ranks (TF_DSV41_MARKOV_FULL={d})", .{ x.world, x.mk_full });
++        }
++    }
++
+     pub fn deinit(x: *Dev) void {
+         if (x.chain) |ch| ch.deinit();
+         const cs = x.cache.stats;
+-        std.log.scoped(.dsv41).info("draft graphs: {t}, {d} passes, {d} graphed; {d} captured, {d} replayed, {d} eager; {d} checked, {d} mismatched", .{ x.active, x.stats.passes, x.stats.graphed, cs.captured, cs.replayed, cs.eager, x.checked, x.mismatches });
++        std.log.scoped(.dsv41).info("draft graphs: {t}, {d} passes ({d} FULL), {d} graphed; {d} captured, {d} replayed, {d} eager; {d} checked, {d} mismatched", .{ x.active, x.stats.passes, x.stats.full_passes, x.stats.graphed, cs.captured, cs.replayed, cs.eager, x.checked, x.mismatches });
+         x.cache.deinit();
+         x.send.free();
+         x.gathered.free();
+@@ -177,6 +239,14 @@ pub const Dev = struct {
+         if (x.anchor_scores) |*b| b.free();
+         if (x.tail_send) |*b| b.free();
+         if (x.tail_gathered) |*b| b.free();
++        if (x.full_host) |*b| b.free();
++        if (x.full_out) |*b| b.free();
++        if (x.full_gath) |*b| b.free();
++        if (x.full_local) |*b| b.free();
++        if (x.full_part) |*b| b.free();
++        if (x.full_params_host) |*b| b.free();
++        if (x.full_params) |*b| b.free();
++        if (x.full_fns) |*f| f.unload();
+         x.host.free();
+         x.done.deinit();
+         x.agreement.deinit();
+@@ -205,6 +275,77 @@ pub const Dev = struct {
+         return if (x.active == .graphs and x.tail_gathered != null) x.tail_gathered.?.ptr else 0;
+     }
+ 
++    /// Eligibility for graphed two-rank full-vocab keyed Markov-Gumbel chain (FULL3 / FULL5).
++    pub fn fullReady(x: *const Dev, width: usize, slots: usize) bool {
++        if (x.active != .graphs or x.mk_full == 0 or !x.full_tree_off) return false;
++        if (x.world != 2 or slots == 0 or slots > 4 or width == 0) return false;
++        const max_w: usize = if (x.mk_full >= 2) 5 else 3;
++        if (width > max_w or slots * width > 16) return false;
++        if (x.anchor_scores == null or x.full_fns == null or x.full_out == null or x.full_params == null) return false;
++        if (dk.sampling.Functions.emcEnabled()) return false;
++        return true;
++    }
++
++    /// Stage per-slot FullSlotParam onto persistent device buffer BEFORE graph replay.
++    pub fn stageFullParams(x: *Dev, params: []const dk.sampling.Functions.FullSlotParam) !void {
++        const P = dk.sampling.Functions.FullSlotParam;
++        const bytes = params.len * @sizeOf(P);
++        const dst: []P = @alignCast(std.mem.bytesAsSlice(P, x.full_params_host.?.bytes[0..bytes]));
++        @memcpy(dst, params);
++        try cuda.DeviceBuffer.uploadAsync(x.full_params.?, 0, std.mem.sliceAsBytes(dst), x.stream.handle);
++    }
++
++    /// Pinned results of FULL3/FULL5 (valid after d.wait()): [tok[16], conf[16], margin[16]].
++    pub fn fullResults(x: *const Dev) struct { draft: []const i32, conf: []const f32, margin: []const f32 } {
++        const b = x.full_host.?.bytes;
++        return .{
++            .draft = @alignCast(std.mem.bytesAsSlice(i32, b[0..64])),
++            .conf = @alignCast(std.mem.bytesAsSlice(f32, b[64..128])),
++            .margin = @alignCast(std.mem.bytesAsSlice(f32, b[128..192])),
++        };
++    }
++
++    /// Graphed two-rank full-vocab keyed Markov-Gumbel chain inside ds_out (0048/0049).
++    pub fn launchFull(x: *Dev, r: *run.Runner, logits_t: calls.Tensor, hid_t: calls.Tensor, rows: usize, width: usize, pos_off: usize, cfg_vocab: usize, cfg_mk_rank: usize) !void {
++        if (!x.full_logged and x.comm.rank() == 0) {
++            x.full_logged = true;
++            std.log.scoped(.dsv41).info("draft full: first FULL{d} graphed two-rank full-vocab Markov-Gumbel pass (S={d}, pos_off={d})", .{ width, rows / width, pos_off });
++        }
++        const S: usize = rows / width;
++        if (S == 0 or S > 4 or rows != S * width or rows > 16) return error.Shape;
++        const V: usize = @intCast(logits_t.shape[1]);
++        const anc = x.anchor_scores orelse return error.NoMarkovFull;
++        if (S * V * 4 > anc.len) return error.Shape;
++        const fns = &(x.full_fns orelse return error.NoFullChain);
++        const ops = r.kernels.others(r.stream);
++        const s64 = r.addressOf("w.ds.i64") orelse return error.Unbound;
++        const mw1 = (r.weights.get("dspark.markov.w1") orelse return error.NoWeight).ptr;
++        const mw2 = (r.weights.get("dspark.markov.w2") orelse return error.NoWeight).ptr;
++        const lg_ptr = try r.tensorAddr(logits_t);
++        const hid_ptr = try r.tensorAddr(hid_t);
++        const out_base = x.full_out.?.ptr;
++        const tok_ptr = out_base;
++        const conf_ptr = out_base + 64;
++        const margin_ptr = out_base + 128;
++        const prop = dspark.proposalCalibration();
++        // Best GB10 SM-saturation chunk size from standalone microbenchmark: 1024 at S=2, 2048 at S=1/3/4.
++        const chunk_sz: usize = if (S == 2) 1024 else 2048;
++        for (0..width) |step_i| {
++            try ops.dsMarkovScoresFull(lg_ptr, V, V, x.vocab_lo, S, width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, mw2, @intCast(cfg_mk_rank), prop.alpha, prop.beta, anc.ptr);
++            try fns.dsGumbelTop2Local(r.stream, anc.ptr, V, chunk_sz, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_part.?.ptr, x.full_local.?.ptr);
++            // Each GumbelTop2 = 32 B = 4 f64 words (32-128 B/rank total -> fast RoCE mailbox).
++            try x.comm.allGather(x.full_local.?.ptr, x.full_gath.?.ptr, 4 * S, .f64, r.stream.handle);
++            try fns.dsGumbelTop2Merge(r.stream, x.full_gath.?.ptr, x.world, S, width, step_i, x.full_params.?.ptr, tok_ptr, margin_ptr);
++        }
++        if (x.conf) {
++            const cw = (r.weights.get("dspark.conf") orelse return error.NoWeight).ptr;
++            try fns.dsConfFinalize(r.stream, hid_ptr, cw, mw1, s64, tok_ptr, x.hidden, cfg_mk_rank, S, width, cfg_vocab, conf_ptr);
++        }
++        if (x.comm.rank() == 0) {
++            try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.full_host.?.bytes.ptr, out_base, 192, r.stream.handle), "cuMemcpyDtoHAsync");
++        }
++    }
++
+     /// ds_out on the device for `rows` rows at offset `at` (no sync or alloc; graphable): candidates, gather, copies.
+     pub fn launch(x: *Dev, r: *run.Runner, logits_t: calls.Tensor, hid_t: calls.Tensor, rows: usize, at: usize) !void {
+         return x.launchWidth(r, logits_t, hid_t, rows, at, rows, 0, 0);
+@@ -351,7 +492,22 @@ pub const Dev = struct {
+ 
+     /// The device buffers a graphed pass bakes in besides the runner's roles.
+     pub fn words(x: *const Dev, out: []u64) usize {
+-        const w = [_]u64{ x.send.ptr, x.gathered.ptr, x.cands_scr.ptr, @intFromPtr(x.host.bytes.ptr), @intFromPtr(x.stage.bytes.ptr) };
++        const w = [_]u64{
++            x.send.ptr,
++            x.gathered.ptr,
++            x.cands_scr.ptr,
++            if (x.anchor_scores) |b| b.ptr else 0,
++            if (x.tail_send) |b| b.ptr else 0,
++            if (x.tail_gathered) |b| b.ptr else 0,
++            if (x.full_params) |b| b.ptr else 0,
++            if (x.full_part) |b| b.ptr else 0,
++            if (x.full_local) |b| b.ptr else 0,
++            if (x.full_gath) |b| b.ptr else 0,
++            if (x.full_out) |b| b.ptr else 0,
++            if (x.full_host) |b| @intFromPtr(b.bytes.ptr) else 0,
++            @intFromPtr(x.host.bytes.ptr),
++            @intFromPtr(x.stage.bytes.ptr),
++        };
+         @memcpy(out[0..w.len], &w);
+         var m: usize = w.len;
+         if (x.chain) |ch| for (ch.bufs) |b| {
+@@ -667,10 +823,10 @@ pub const Chain = struct {
+ 
+ /// The fingerprint of a pass: the runner's owned buffers, its scratch, the pass's own and `extra`.
+ pub fn fingerprint(r: *const run.Runner, x: *const Dev, extra: []const u64) u64 {
+-    var words: [80]u64 = undefined;
++    var words: [128]u64 = undefined;
+     var m: usize = 0;
+     for (r.owned.items) |b| {
+-        if (m + 2 > 60) break;
++        if (m + 2 > 80) break;
+         words[m] = b.ptr;
+         words[m + 1] = b.len;
+         m += 2;
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu_device.zig b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+index 5e6453ef..8fe7870d 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+@@ -32,7 +32,7 @@ pub fn afterPick(ctx: *anyopaque, pick: fwd.Forward.PickDevice) anyerror!void {
+ }
+ 
+ /// after_sample, every rank: the window's accept on the device (ds_accept_rows), then the pass as afterPick.
+-pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void {
++pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64, _: ?fwd.Forward.SampleInfo) anyerror!void {
+     const x: *GpuPass = @ptrCast(@alignCast(ctx));
+     if (chosen == 0 or n == 0) {
+         x.armed = null;
+diff --git a/zig/src/families/deepseek_v41/dspark_rows.zig b/zig/src/families/deepseek_v41/dspark_rows.zig
+index aeb5b10e..b8f56187 100644
+--- a/zig/src/families/deepseek_v41/dspark_rows.zig
++++ b/zig/src/families/deepseek_v41/dspark_rows.zig
+@@ -9,6 +9,8 @@ pub const op_ingest: i64 = 40;
+ pub const op_propose: i64 = 41;
+ /// 42: [op, slot]: the slot's draft context restarts (a new request).
+ pub const op_reset: i64 = 42;
++/// 58: [op, k, at, width, (slot, anchor, start, seed, temp_bits) x k]: FULL3/FULL5 graphed full-vocab pass.
++pub const op_propose_full: i64 = 58;
+ 
+ pub const Error = error{ BadPlan, Group, Rows };
+ 
+@@ -187,6 +189,39 @@ pub fn proposeOf(msg: []const i64, valid: []const u64, out: []Member) ![]Member
+     return out[0..k];
+ }
+ 
++pub const FullSlotMsg = struct { seed: u64, temp: f64 };
++
++pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize, width: u32, buf: []i64) ![]const i64 {
++    if (ms.len == 0 or ms.len != params.len or 4 + 5 * ms.len > buf.len) return error.BadPlan;
++    buf[0] = op_propose_full;
++    buf[1] = @intCast(ms.len);
++    buf[2] = @intCast(at);
++    buf[3] = @intCast(width);
++    for (ms, params, 0..) |m, p, i| {
++        buf[4 + 5 * i] = m.slot;
++        buf[5 + 5 * i] = m.anchor;
++        buf[6 + 5 * i] = @intCast(m.start);
++        buf[7 + 5 * i] = @bitCast(p.seed);
++        buf[8 + 5 * i] = @bitCast(p.temp);
++    }
++    return buf[0 .. 4 + 5 * ms.len];
++}
++
++pub fn proposeFullOf(msg: []const i64, valid: []const u64, ms_out: []Member, params_out: []FullSlotMsg) !struct { ms: []Member, params: []FullSlotMsg, at: usize, width: u32 } {
++    if (msg.len < 4 or msg[0] != op_propose_full) return error.BadPlan;
++    const k: usize = @intCast(msg[1]);
++    if (k == 0 or k > ms_out.len or k > params_out.len or msg.len != 4 + 5 * k) return error.BadPlan;
++    const at: usize = @intCast(msg[2]);
++    const width: u32 = @intCast(msg[3]);
++    for (ms_out[0..k], params_out[0..k], 0..) |*m, *p, i| {
++        const slot: u32 = @intCast(msg[4 + 5 * i]);
++        if (slot >= valid.len) return error.BadPlan;
++        m.* = .{ .slot = slot, .anchor = @intCast(msg[5 + 5 * i]), .start = @intCast(msg[6 + 5 * i]), .valid = valid[slot] };
++        p.* = .{ .seed = @bitCast(msg[7 + 5 * i]), .temp = @bitCast(msg[8 + 5 * i]) };
++    }
++    return .{ .ms = ms_out[0..k], .params = params_out[0..k], .at = at, .width = width };
++}
++
+ /// Where an ingest's taps rows are: `src` (0 "w.taps", 1 the stash, -1 not on the device) and the row within it.
+ pub const TapsAt = struct { src: i64, skip: i64 };
+ 
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index abef6f80..41064b64 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -68,6 +68,10 @@ pub const SlotPass = struct {
+     cur_k: usize = 1,
+     /// the group being issued: its active draft width (dspark_block or narrow)
+     cur_width: u32 = 0,
++    cur_full: bool = false,
++    cur_pos_off: usize = 0,
++    draft_temp_scale: f64 = 1.0,
++    draft_temp_adapt: bool = false,
+     last_logits: u64 = 0,
+     last_v: usize = 0,
+     /// the speculative pass's asks (sorted by slot) and its groups, between `begin` and `collect`
+@@ -94,16 +98,17 @@ pub const SlotPass = struct {
+     bstats: struct { rounds: u64 = 0, slots: u64 = 0, checked: u64 = 0, check_rows: u64 = 0, differ: u64 = 0 } = .{},
+     /// TF_DSV41_DRAFT_CAPTURE=1: pass keys (size << 16 | row) regular rounds issued since graphs mode; others run once.
+     capture_first: bool = false,
+-    seen: [32]u32 = undefined,
++    seen: [64]u32 = undefined,
+     nseen: usize = 0,
+     declined: u64 = 0,
+ 
+     const Side = struct { stream: cuda.Stream, done: cuda.Event, mark: cuda.Event, rounds: u64 = 0, slots: u64 = 0, serial: u64 = 0 };
+ 
+-    pub const Begun = struct { n: usize, width: u32, groups: [16][2]usize, ng: usize };
++    pub const Begun = struct { n: usize, width: u32, groups: [16][2]usize, ng: usize, full: bool = false };
+ 
+-    const Arm = struct { start: u64, n: u32, sampled: bool, width: u32, chosen: bool = false };
+-    const Dl = struct { k: usize, width: u32, slots: [16]u32 };
++    const Arm = struct { start: u64, n: u32, sampled: bool, width: u32, chosen: bool = false, s: ?fwd.Forward.SampleInfo = null };
++    const FullSlotParam = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
++    const Dl = struct { k: usize, width: u32, slots: [16]u32, full: bool = false, full_params: [4]FullSlotParam = @splat(.{}) };
+     /// dscr / hscr layout (i64): ids [64], picks [64], segs [16][3], acc [16][3], mem [16][16][3]
+     pub const scr_ids = 0;
+     pub const scr_picks = 64;
+@@ -187,6 +192,8 @@ pub const SlotPass = struct {
+             .narrow = narrow,
+             .narrow_group = ng,
+             .cur_width = f.cfg.dspark_block,
++            .draft_temp_scale = dspark.draftTempScale() catch 1.0,
++            .draft_temp_adapt = dspark.draftTempAdapt() catch false,
+             .valid = valid,
+             .arena = std.heap.ArenaAllocator.init(gpa),
+             .programs = undefined,
+@@ -230,6 +237,7 @@ pub const SlotPass = struct {
+             } else {
+                 _ = try x.device(&x.send, 2 * R * f.cfg.hidden); // the embedding's and exchanges' send, at its largest
+                 x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, one.k, f.cfg.hidden, n * nslots, one.conf != null, dsd.Dev.regionBytes(max_len64, max_len32), nslots, (try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world())).lo);
++                try x.dev.?.initFull(r.kernels.others(r.stream).f.ds_markov_scores_full != null);
+                 // the speculative round from the row window's device pick: this pass takes the forward's hook over
+                 const ko = r.kernels.others(r.stream).f;
+                 if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= 16) {
+@@ -503,6 +511,7 @@ pub const SlotPass = struct {
+     pub const devFinishRound = slots_device.devFinishRound;
+     pub const chainResults = slots_device.chainResults;
+     pub const devGroup = slots_device.devGroup;
++    pub const devGroupFull = slots_device.devGroupFull;
+     pub const passKey = slots_device.passKey;
+     pub const wasSeen = slots_device.wasSeen;
+     pub const markSeen = slots_device.markSeen;
+@@ -572,6 +581,16 @@ pub const SlotPass = struct {
+                 }
+                 try x.runGroup(try rows.proposeOf(msg, x.valid, ms[0..x.group]));
+             },
++            rows.op_propose_full => {
++                var ms: [4]rows.Member = undefined;
++                var fms: [4]rows.FullSlotMsg = undefined;
++                const got = try rows.proposeFullOf(msg, x.valid, &ms, &fms);
++                var fp: [4]FullSlotParam = undefined;
++                for (got.params, 0..) |p, i| fp[i] = .{ .seed = p.seed, .temp = p.temp, .sampled = 1 };
++                try x.devGroupFull(got.ms, fp[0..got.ms.len], got.at, got.width);
++                try x.dev.?.settle();
++                return;
++            },
+             else => {
+                 const e = x.prev_ext orelse return error.BadPlan;
+                 try e.run(e.ptr, msg);
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 63c5190b..a1fefe97 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -73,7 +73,7 @@ pub fn afterPick(ctx: *anyopaque, pick: fwd.Forward.PickDevice) anyerror!void {
+ }
+ 
+ /// After a sampled call's device choice (every rank): a sampled armed slot gets its rows; the round may start.
+-pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void {
++pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64, samp: ?fwd.Forward.SampleInfo) anyerror!void {
+     const x: *SlotPass = @ptrCast(@alignCast(ctx));
+     if (chosen == 0 or n == 0) {
+         x.armed = @splat(null);
+@@ -86,6 +86,7 @@ pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!voi
+         const r = x.f.runner;
+         try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(x.dscr.?.ptr + 8 * (scr_picks + pd.a), chosen, 8 * @as(usize, n), r.stream.handle), "cuMemcpyDtoDAsync");
+         a.chosen = true;
++        a.s = samp;
+     };
+     return x.tryLaunch();
+ }
+@@ -116,10 +117,34 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         }
+     }
+     const grp = x.activeGroup(n);
++    var gs0: [16][2]usize = undefined;
++    const ng0 = rows.groups(k, grp, &gs0);
++    const FullSlotParam = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
++    var fparams: [4]FullSlotParam = @splat(.{});
++    var use_full = (ng0 == 1 and d.fullReady(n, k) and f.cfg.dspark_markov_rank == 256 and
++        !x.draft_temp_adapt and x.draft_temp_scale > 0.0);
++    if (use_full) {
++        for (slots[0..k], 0..) |sl, j| {
++            const am = x.armed[sl].?;
++            const si = am.s orelse {
++                use_full = false;
++                break;
++            };
++            if (!am.sampled or !(si.temperature > 0.0) or si.top_k != 0 or si.min_p > 0.0) {
++                use_full = false;
++                break;
++            }
++            fparams[j] = .{
++                .seed = si.seed & ((@as(u64, 1) << 63) - 1),
++                .temp = si.temperature * x.draft_temp_scale,
++                .sampled = 1,
++            };
++        }
++    }
++    const alg: u8 = if (use_full) 1 else 0;
+     if (x.capture_first and d.active == .graphs) {
+         // TF_DSV41_DRAFT_CAPTURE: a group whose pass no regular round has issued yet: the regular path this round
+-        var gs0: [16][2]usize = undefined;
+-        for (gs0[0..rows.groups(k, grp, &gs0)]) |g| if (!x.wasSeen(passKey(n, g[1] - g[0], g[0] * n))) {
++        for (gs0[0..ng0]) |g| if (!x.wasSeen(passKey(alg, n, g[1] - g[0], g[0] * n))) {
+             x.armed = @splat(null);
+             x.declined += 1;
+             return;
+@@ -180,19 +205,23 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         const moff = 8 * (scr_mem + 48 * (g[0] % 16));
+         try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = dev + moff, .len = 8 * 3 * gk }, 0, std.mem.sliceAsBytes(mem), r.stream.handle);
+         try ops.dsStageRows(dev + 8 * scr_acc, dev + moff, gk, s64, s32, n, W, ring, x.one.shape.noise, .{ lay.ids, lay.positions, lay.tokens, lay.counts, lay.lo, lay.hi });
++        if (use_full) try d.stageFullParams(fparams[0..gk]);
+         x.stats.passes += 1;
+         x.stats.slots += gk;
+         x.cur_at = at;
+         x.cur_k = gk;
+         x.cur_width = n;
++        x.cur_full = use_full;
++        x.cur_pos_off = @intCast(lay.positions);
+         r.glue = .{ .ctx = x, .run = glueFn };
+         const extra = [_]u64{ if (x.send) |sb| sb.ptr else 0, if (x.send) |sb| sb.len else 0 };
+-        try d.issueReplay(passKey(n, gk, at), dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
++        if (use_full) d.stats.full_passes += 1;
++        try d.issueReplay(passKey(alg, n, gk, at), dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
+         try d.settle(); // counted here on every rank (rank 0's collect does not count it again)
+     }
+     try d.mark();
+     if (x.f.comm.rank() == 0 or x.f.link == null) {
+-        x.dl = .{ .k = k, .width = n, .slots = undefined };
++        x.dl = .{ .k = k, .width = n, .slots = undefined, .full = use_full, .full_params = fparams };
+         @memcpy(x.dl.?.slots[0..k], slots[0..k]);
+     }
+ }
+@@ -231,17 +260,30 @@ pub fn takeDevice(x: *SlotPass, asks: []const iface.Ask) !bool {
+         for (x.order[0..asks.len], 0..) |i, j| {
+             const a = asks[i];
+             if (a.slot != dl.slots[j] or h[scr_acc + 3 * j + 1] != a.anchor or h[scr_acc + 3 * j + 2] != @as(i64, @intCast(a.start))) ok = false;
++            if (dl.full) {
++                if (!a.params.sampled or a.params.top_k != 0 or a.params.min_p > 0.0 or
++                    a.params.seed != dl.full_params[j].seed or
++                    @as(u64, @bitCast(a.params.temperature)) != @as(u64, @bitCast(dl.full_params[j].temp)))
++                {
++                    ok = false;
++                }
++            }
+         }
+     }
+     if (!ok) {
+         x.dstats.device_dropped += 1;
+         return false;
+     }
+-    var bg: Begun = .{ .n = asks.len, .width = dl.width, .groups = undefined, .ng = 0 };
++    var bg: Begun = .{ .n = asks.len, .width = dl.width, .groups = undefined, .ng = 0, .full = dl.full };
+     bg.ng = rows.groups(asks.len, x.activeGroup(dl.width), &bg.groups);
+     x.begun = bg;
+     x.begun_dev = true;
+     x.dstats.device_starts += 1;
++    if (bg.full) {
++        // FULL3/FULL5 already ran the full-vocab chain + 192B DtoH inside the graphed pass!
++        try x.dev.?.mark();
++        return true;
++    }
+     // the chain after the round's passes (enqueued at the pick), the round's event re-recorded after it
+     if (try x.launchChain(asks, dl.width) or x.dev.?.active == .graphs) try x.dev.?.mark();
+     return true;
+@@ -275,6 +317,38 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+     var b: Begun = .{ .n = asks.len, .width = width, .groups = undefined, .ng = 0 };
+     b.ng = rows.groups(asks.len, grp, &b.groups);
+     const n: usize = width;
++    const FullSlotParam = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
++    var use_full = (b.ng == 1 and d.stats.passes >= dsd.check_passes and d.fullReady(width, asks.len) and
++        x.f.cfg.dspark_markov_rank == 256 and !x.draft_temp_adapt and x.draft_temp_scale > 0.0);
++    var fp: [4]FullSlotParam = @splat(.{});
++    var fmsg: [4]rows.FullSlotMsg = undefined;
++    if (use_full) {
++        for (x.order[0..asks.len], 0..) |i, j| {
++            const a = asks[i];
++            if (!a.params.sampled or !(a.params.temperature > 0.0) or a.params.top_k != 0 or a.params.min_p > 0.0) {
++                use_full = false;
++                break;
++            }
++            fp[j] = .{ .seed = a.params.seed, .temp = a.params.temperature, .sampled = 1 };
++            fmsg[j] = .{ .seed = a.params.seed, .temp = a.params.temperature };
++        }
++    }
++    b.full = use_full;
++    if (use_full) {
++        var ms: [4]rows.Member = undefined;
++        for (x.order[0..asks.len], ms[0..asks.len]) |i, *m| {
++            const a = asks[i];
++            if (a.slot >= x.nslots) return error.Slots;
++            m.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .valid = x.valid[a.slot] };
++        }
++        var buf: [4 + 5 * 4]i64 = undefined;
++        try x.sendOp(try rows.proposeFullMsg(ms[0..asks.len], fmsg[0..asks.len], 0, width, &buf));
++        try x.devGroupFull(ms[0..asks.len], fp[0..asks.len], 0, width);
++        try d.settle();
++        try d.mark();
++        x.begun = b;
++        return;
++    }
+     for (b.groups[0..b.ng], 0..) |g, gi| {
+         var ms: [16]rows.Member = undefined;
+         const idx = x.order[g[0]..g[1]];
+@@ -338,6 +412,30 @@ pub fn devFinishRound(x: *SlotPass, asks: []const iface.Ask, out: []iface.Propos
+     const B: usize = x.f.cfg.dspark_block;
+     const c: usize = x.f.comm.world() * x.one.k;
+     const D: usize = x.f.cfg.hidden;
++    if (b.full) {
++        const res = d.fullResults();
++        for (x.order[0..b.n], 0..) |i, j| {
++            const a = asks[i];
++            const o = out[i];
++            if (o.drafts.len != B or o.conf.len != B) return error.CandidateWidth;
++            for (o.drafts[0..n], res.draft[j * n ..][0..n]) |*t, v| t.* = @intCast(v);
++            if (x.one.conf != null) @memcpy(o.conf[0..n], res.conf[j * n ..][0..n]) else @memset(o.conf[0..n], 0.5);
++            x.recordConf(a.slot, @intCast(n), o.conf[0..n]);
++            if (n < B) {
++                @memset(o.drafts[n..B], o.drafts[n - 1]);
++                @memset(o.conf[n..B], 0.0);
++            }
++            if (o.margin) |mg| {
++                if (mg.len == B) {
++                    @memcpy(mg[0..n], res.margin[j * n ..][0..n]);
++                    if (n < B) @memset(mg[n..B], -1.0);
++                } else @memset(mg, -1.0);
++            }
++            if (o.emc) |em| @memset(em, .{});
++        }
++        x.begun = null;
++        return;
++    }
+     if (d.chain) |ch| if (ch.launched == b.n) {
+         try x.chainResults(ch, asks, out, b);
+         x.begun = null;
+@@ -477,17 +575,46 @@ pub fn devGroup(x: *SlotPass, ms: []const rows.Member, at: usize, width: u32) !v
+     x.stats.slots += ms.len;
+     x.cur_at = at;
+     x.cur_width = n;
++    x.cur_full = false;
++    x.cur_pos_off = @intCast(lay.positions);
+     r.glue = .{ .ctx = x, .run = glueFn };
+     const extra = [_]u64{ if (x.send) |b| b.ptr else 0, if (x.send) |b| b.len else 0 };
+     x.cur_k = ms.len;
+-    const key = passKey(n, ms.len, at);
+-    if (x.capture_first and d.active == .graphs) x.markSeen(key);
++    const key = passKey(0, n, ms.len, at);
+     try d.issue(key, dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
++    if (x.capture_first and d.active == .graphs and d.cache.has(key)) x.markSeen(key);
+ }
+ 
+-/// A pass's graph key: its active width, slot count, and first row in the round.
+-pub fn passKey(width: u32, k: usize, at: usize) u32 {
+-    return @intCast((width << 24) | (@as(u32, @intCast(k)) << 16) | @as(u32, @intCast(at)));
++/// One FULL3/FULL5 group on the device: statics + FullSlotParam staged, full-vocab chain graphed inside ds_out.
++pub fn devGroupFull(x: *SlotPass, ms: []const rows.Member, fparams: []const @import("dsv41_kernels").sampling.Functions.FullSlotParam, at: usize, width: u32) !void {
++    const d = x.dev.?;
++    const f = x.f;
++    const n: u32 = width;
++    const lay = emit.Layout.of(@intCast(ms.len), n, f.cfg.window);
++    const sv = try d.statics(at / @as(usize, n), @intCast(lay.len64), @intCast(lay.len32));
++    rows.stage(lay, n, f.cfg.window, @intCast(emit.ringRows(f.cfg)), x.one.shape.noise, ms, sv[0], sv[1]);
++    const r = f.runner;
++    try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = r.addressOf("w.ds.i64") orelse return error.Unbound, .len = 8 * @as(usize, @intCast(lay.len64)) }, 0, std.mem.sliceAsBytes(sv[0]), r.stream.handle);
++    try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = r.addressOf("w.ds.i32") orelse return error.Unbound, .len = 4 * @as(usize, @intCast(lay.end32)) }, 0, std.mem.sliceAsBytes(sv[1][0..@intCast(lay.end32)]), r.stream.handle);
++    try d.stageFullParams(fparams);
++    x.stats.passes += 1;
++    x.stats.slots += ms.len;
++    x.cur_at = at;
++    x.cur_width = n;
++    x.cur_full = true;
++    x.cur_pos_off = @intCast(lay.positions);
++    r.glue = .{ .ctx = x, .run = glueFn };
++    const extra = [_]u64{ if (x.send) |b| b.ptr else 0, if (x.send) |b| b.len else 0 };
++    x.cur_k = ms.len;
++    const key = passKey(1, n, ms.len, at);
++    d.stats.full_passes += 1;
++    try d.issue(key, dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
++    if (x.capture_first and d.active == .graphs and d.cache.has(key)) x.markSeen(key);
++}
++
++/// A pass's graph key: algorithm tag (0=legacy, 1=FULL), active width, slot count, and first row in the round.
++pub fn passKey(alg: u8, width: u32, k: usize, at: usize) u32 {
++    return @intCast((@as(u32, alg & 0xF) << 28) | ((width & 0xFF) << 20) | ((@as(u32, @intCast(k)) & 0xFF) << 12) | (@as(u32, @intCast(at)) & 0xFFF));
+ }
+ 
+ pub fn wasSeen(x: *const SlotPass, key: u32) bool {
+@@ -556,6 +683,9 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         if (x.dev) |dv| if (dv.on()) {
+             x.last_logits = try r.tensorAddr(c.args[0].arg.t);
+             x.last_v = @intCast(c.args[0].arg.t.shape[1]);
++            if (x.cur_full) {
++                return dv.launchFull(r, c.args[0].arg.t, c.args[1].arg.t, @intCast(c.args[0].arg.t.shape[0]), x.cur_width, x.cur_pos_off, x.f.cfg.vocab, x.f.cfg.dspark_markov_rank);
++            }
+             return dv.launchWidth(r, c.args[0].arg.t, c.args[1].arg.t, @intCast(c.args[0].arg.t.shape[0]), x.cur_at, x.cur_width, x.f.cfg.vocab, x.f.cfg.dspark_markov_rank);
+         };
+         return x.hostStep(r, c.args[0].arg.t, c.args[1].arg.t);
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index ecbd24e4..ed8a9682 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -374,8 +374,11 @@ pub const Forward = struct {
+     /// Work enqueued from the device pick, on every rank, after the pick's copy back and before the host waits for it.
+     pub const AfterPick = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, pick: PickDevice) anyerror!void };
+ 
++    /// Per-segment sampling parameters propagated symmetrically to both ranks on device-start hooks.
++    pub const SampleInfo = struct { seed: u64 = 0, temperature: f64 = 0.0, top_k: u32 = 0, top_p: f64 = 1.0, min_p: f64 = 0.0 };
++
+     /// Work enqueued from sampled device choices (rows [row0, row0 + n) into `chosen` int64 [n]), every rank.
+-    pub const AfterSample = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void };
++    pub const AfterSample = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque, row0: u32, n: u32, chosen: u64, s: ?SampleInfo) anyerror!void };
+ 
+     pub fn pickDevice(f: *const Forward) ?PickDevice {
+         return f.pick_last;
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index e0beb9c6..e4d7afe0 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -120,6 +120,30 @@ pub fn dsCandidatesFast(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: us
+     try o.go(fm, .{ rows, 1, 1 }, 512, 0, null, &a2);
+ }
+ 
++/// Full-vocab Markov scoring for step step_i across S <= 4 slots (0048/0049 FULL3/FULL5).
++pub fn dsMarkovScoresFull(o: Ops, lg: u64, ld: usize, V: usize, id0: u32, n_slots: usize, width: usize, step_i: usize, vocab: u32, row_ids: u64, prev_toks: u64, w1: u64, w2: u64, markov_rank: u32, alpha: f32, beta: f32, out_scores: u64) !void {
++    const f = o.f.ds_markov_scores_full orelse return error.NoMarkovFull;
++    if (n_slots == 0 or n_slots > 4 or V == 0) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(lg);
++    a.add(@as(i64, @intCast(ld)));
++    a.add(@as(c_int, @intCast(V)));
++    a.add(@as(c_int, @intCast(id0)));
++    a.add(@as(c_int, @intCast(n_slots)));
++    a.add(@as(c_int, @intCast(width)));
++    a.add(@as(c_int, @intCast(step_i)));
++    a.add(@as(c_int, @intCast(vocab)));
++    a.add(row_ids);
++    a.add(prev_toks);
++    a.add(w1);
++    a.add(w2);
++    a.add(@as(c_int, @intCast(markov_rank)));
++    a.add(alpha);
++    a.add(beta);
++    a.add(out_scores);
++    try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
++}
++
+ /// Parallel 2-stage DSpark candidates with Pos-0 Markov rescue (union or full-vocab) + wide tail packing (0041 + 0044).
+ pub fn dsCandidatesFastMarkov(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize, id0: u32, parts: usize, scratch: u64, out: u64, row_ids: u64, width: usize, vocab: u32, w1: u64, w2: u64, markov_rank: u32, alpha: f32, beta: f32, anchor_mode: u8, anchor_scores: u64, tail_k: usize, tail_out: u64) !void {
+     const fp = o.f.ds_cands_part orelse return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 485d6661..e4e0d554 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -62,6 +62,7 @@ pub const Functions = struct {
+     ds_cands_part: ?cuda.Function = null,
+     ds_cands_part_anchor: ?cuda.Function = null,
+     ds_markov_anchor_scores: ?cuda.Function = null,
++    ds_markov_scores_full: ?cuda.Function = null,
+     ds_cands_merge: ?cuda.Function = null,
+     ds_cands_merge_markov: ?cuda.Function = null,
+     /// glue.cu's device pick (TF_DSV41_GREEDY_GPU); null in a fatbin built before it (the pairs merged on the host)
+@@ -149,6 +150,7 @@ pub const Functions = struct {
+         f.ds_cands_part = m_glue.function("dsv41_ds_cands_part") catch null;
+         f.ds_cands_part_anchor = m_glue.function("dsv41_ds_cands_part_anchor") catch null;
+         f.ds_markov_anchor_scores = m_glue.function("dsv41_ds_markov_anchor_scores") catch null;
++        f.ds_markov_scores_full = m_glue.function("dsv41_ds_markov_scores_full") catch null;
+         f.ds_cands_merge = m_glue.function("dsv41_ds_cands_merge") catch null;
+         f.ds_cands_merge_markov = m_glue.function("dsv41_ds_cands_merge_markov") catch null;
+         f.pick_pack = m_glue.function(glue.pick_pack_sym) catch null;
+@@ -664,6 +666,7 @@ pub const Ops = struct {
+     pub const dsCandidates = glue_ops.dsCandidates;
+     pub const dsCandidatesFast = glue_ops.dsCandidatesFast;
+     pub const dsCandidatesFastMarkov = glue_ops.dsCandidatesFastMarkov;
++    pub const dsMarkovScoresFull = glue_ops.dsMarkovScoresFull;
+     pub const dsStage = glue_ops.dsStage;
+     pub const dsAcceptRows = glue_ops.dsAcceptRows;
+     pub const dsStageRows = glue_ops.dsStageRows;
+diff --git a/zig/src/families/deepseek_v41/sampling_gpu.zig b/zig/src/families/deepseek_v41/sampling_gpu.zig
+index e029d149..ab7d1583 100644
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -192,13 +192,13 @@ pub const GpuSampler = struct {
+             if (p0 != null and isNucleusRow(g.s)) skipped_nuc = true;
+         }
+         if (!any) {
+-            if (skipped_nuc) try h.run(h.ctx, segs[0].row0, 0, 0);
++            if (skipped_nuc) try h.run(h.ctx, segs[0].row0, 0, 0, null);
+             return false;
+         }
+         if (skipped_nuc) {
+             // Mixed top_k + nucleus batch: cancel armed device start symmetrically on both ranks so
+             // nucleus segments never leave stale a.chosen == false entries in SlotPass.armed.
+-            try h.run(h.ctx, segs[0].row0, 0, 0);
++            try h.run(h.ctx, segs[0].row0, 0, 0, null);
+             return false;
+         }
+         try x.ensureDevice(host.len, n);
+@@ -211,7 +211,7 @@ pub const GpuSampler = struct {
+             if (isNucleusRow(g.s)) continue;
+             const count = pipe.countOf(g.s, vocab, x.p.nucleus);
+             try ops.vsChoose(gathered, W, n, k, count, g.s.seed, p -% a, g.s.top_k, g.s.temperature, g.s.top_p, g.s.min_p, x.chosen.?.ptr);
+-            try h.run(h.ctx, g.row0, g.n, x.chosen.?.ptr + 8 * @as(u64, a));
++            try h.run(h.ctx, g.row0, g.n, x.chosen.?.ptr + 8 * @as(u64, a), sampleInfoOf(g.s));
+         }
+         try x.done.?.synchronize();
+         @memcpy(host, x.pinned.?.bytes[0..host.len]);
+@@ -365,7 +365,7 @@ pub const GpuSampler = struct {
+         if (f.after_sample) |h| {
+             for (segs) |g| {
+                 const a = g.row0 - r0;
+-                try h.run(h.ctx, g.row0, g.n, x.chosen.?.ptr + 8 * @as(u64, a));
++                try h.run(h.ctx, g.row0, g.n, x.chosen.?.ptr + 8 * @as(u64, a), sampleInfoOf(g.s));
+             }
+         }
+         try x.done.?.synchronize();
+@@ -499,10 +499,10 @@ pub const GpuSampler = struct {
+             if (all_cert) {
+                 for (segs) |g| {
+                     const a = g.row0 - r0;
+-                    try h.run(h.ctx, g.row0, g.n, x.chosen.?.ptr + 8 * @as(u64, a));
++                    try h.run(h.ctx, g.row0, g.n, x.chosen.?.ptr + 8 * @as(u64, a), sampleInfoOf(g.s));
+                 }
+             } else {
+-                try h.run(h.ctx, segs[0].row0, 0, 0);
++                try h.run(h.ctx, segs[0].row0, 0, 0, null);
+             }
+         }
+ 
+@@ -654,12 +654,16 @@ pub const GpuSampler = struct {
+         try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.pinned.?.bytes.ptr, gathered, host.len, r.stream.handle), "cuMemcpyDtoHAsync");
+         try x.done.?.record(r.stream);
+         try ops.vsChoose(gathered, W, n, k, count, c.s.seed, p0, c.s.top_k, c.s.temperature, c.s.top_p, c.s.min_p, x.chosen.?.ptr);
+-        try h.run(h.ctx, c.row0, @intCast(n), x.chosen.?.ptr);
++        try h.run(h.ctx, c.row0, @intCast(n), x.chosen.?.ptr, sampleInfoOf(c.s));
+         try x.done.?.synchronize();
+         @memcpy(host, x.pinned.?.bytes[0..host.len]);
+         return true;
+     }
+ 
++    fn sampleInfoOf(s: Sampling) fwd.Forward.SampleInfo {
++        return .{ .seed = s.seed, .temperature = s.temperature, .top_k = s.top_k, .top_p = s.top_p, .min_p = s.min_p };
++    }
++
+     fn isNucleusRow(s: Sampling) bool {
+         return s.temperature > 0 and s.top_k == 0 and s.top_p > 0 and s.top_p < 1;
+     }
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index b9f3b5b4..058ae839 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -25,6 +25,8 @@ pub const Functions = struct {
+     draft_chain_fn: ?cuda.Function = null,
+     /// Wide-search / narrow-sampling native CUDA DSpark chain kernel (0044)
+     draft_chain_search_fn: ?cuda.Function = null,
++    /// Graphed two-rank full-vocab keyed Markov-Gumbel chain kernels (0048/0049 FULL3/FULL5)
++    full_chain: ?FullChain = null,
+     /// Fast batched parallel GPU nucleus kernels (single combined RoCE allGather, FP32 SFU expf sum)
+     nuc_fast: ?NucFast = null,
+     /// Tier-2 exact GPU nucleus certification (Global Top-3 Keyed Gumbel + exact FP64 prefix mass)
+@@ -32,6 +34,20 @@ pub const Functions = struct {
+     /// Exact Maximal Coupling (Leviathan 2023) GPU verification kernels
+     emc: ?EmcFns = null,
+ 
++    pub const FullChain = struct {
++        top2_chunk: cuda.Function,
++        top2_fin: cuda.Function,
++        top2_merge: cuda.Function,
++        conf_finalize: cuda.Function,
++    };
++
++    pub const FullSlotParam = extern struct {
++        seed: u64 = 0,
++        temp: f64 = 1.0,
++        sampled: i32 = 0,
++        _pad: i32 = 0,
++    };
++
+     pub const EmcFns = struct {
+         stats_max: cuda.Function,
+         stats_sum: cuda.Function,
+@@ -129,6 +145,7 @@ pub const Functions = struct {
+         std.debug.assert(@sizeOf(GumbelRowParam) == 32);
+         std.debug.assert(@sizeOf(NucleusRowParam) == 48);
+         std.debug.assert(@sizeOf(DraftChainSlot) == 56);
++        std.debug.assert(@sizeOf(FullSlotParam) == 24);
+         std.debug.assert(@sizeOf(EmcProposal) == 1552);
+     }
+ 
+@@ -168,6 +185,20 @@ pub const Functions = struct {
+         };
+         f.draft_chain_fn = m.function("dsv41_draft_chain") catch null;
+         f.draft_chain_search_fn = m.function("dsv41_draft_chain_search") catch null;
++        var fcs: [4]cuda.Function = undefined;
++        var fc_ok = true;
++        for (full_chain_syms, &fcs) |sym, *x| {
++            x.* = m.function(sym) catch {
++                fc_ok = false;
++                break;
++            };
++        }
++        if (fc_ok) f.full_chain = .{
++            .top2_chunk = fcs[0],
++            .top2_fin = fcs[1],
++            .top2_merge = fcs[2],
++            .conf_finalize = fcs[3],
++        };
+         var nfs: [5]cuda.Function = undefined;
+         var nf_ok = true;
+         for (nuc_fast_syms, &nfs) |sym, *x| {
+@@ -217,6 +248,13 @@ pub const Functions = struct {
+         return f;
+     }
+ 
++    const full_chain_syms = [4][:0]const u8{
++        "dsv41_ds_gumbel_top2_chunk",
++        "dsv41_ds_gumbel_top2_fin",
++        "dsv41_ds_gumbel_top2_merge",
++        "dsv41_ds_conf_finalize",
++    };
++
+     const emc_syms = [5][:0]const u8{
+         "dsv41_sampling_emc_stats_max",
+         "dsv41_sampling_emc_stats_sum",
+@@ -616,6 +654,61 @@ pub const Functions = struct {
+         try cuda.launch.launch(dc, .{ .grid = .{ .x = @intCast(S), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
++    pub fn dsGumbelTop2Local(f: *const Functions, s: cuda.Stream, scores: u64, V: usize, chunk_sz: usize, id0: u32, S: usize, width: usize, step_i: usize, row_pos: u64, sparams: u64, part: u64, out: u64) !void {
++        const fc = f.full_chain orelse return error.NoFullChain;
++        const chunks = std.math.divCeil(usize, V, chunk_sz) catch unreachable;
++        {
++            var args: cuda.Args = .{};
++            args.add(scores);
++            args.add(@as(c_int, @intCast(V)));
++            args.add(@as(c_int, @intCast(chunk_sz)));
++            args.add(@as(c_int, @intCast(id0)));
++            args.add(@as(c_int, @intCast(width)));
++            args.add(@as(c_int, @intCast(step_i)));
++            args.add(row_pos);
++            args.add(sparams);
++            args.add(part);
++            try cuda.launch.launch(fc.top2_chunk, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(S), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++        }
++        var args: cuda.Args = .{};
++        args.add(part);
++        args.add(@as(c_int, @intCast(chunks)));
++        args.add(@as(c_int, @intCast(S)));
++        args.add(out);
++        try cuda.launch.launch(fc.top2_fin, .{ .grid = .{ .x = @intCast(S), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn dsGumbelTop2Merge(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, S: usize, width: usize, step_i: usize, sparams: u64, out_tok: u64, out_margin: u64) !void {
++        const fc = f.full_chain orelse return error.NoFullChain;
++        var args: cuda.Args = .{};
++        args.add(gathered);
++        args.add(@as(c_int, @intCast(W)));
++        args.add(@as(c_int, @intCast(S)));
++        args.add(@as(c_int, @intCast(width)));
++        args.add(@as(c_int, @intCast(step_i)));
++        args.add(sparams);
++        args.add(out_tok);
++        args.add(out_margin);
++        try cuda.launch.launch(fc.top2_merge, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn dsConfFinalize(f: *const Functions, s: cuda.Stream, hid: u64, cw: u64, w1: u64, row_ids: u64, out_tok: u64, D: usize, R_mk: usize, S: usize, width: usize, vocab: usize, out_conf: u64) !void {
++        const fc = f.full_chain orelse return error.NoFullChain;
++        var args: cuda.Args = .{};
++        args.add(hid);
++        args.add(cw);
++        args.add(w1);
++        args.add(row_ids);
++        args.add(out_tok);
++        args.add(@as(c_int, @intCast(D)));
++        args.add(@as(c_int, @intCast(R_mk)));
++        args.add(@as(c_int, @intCast(S)));
++        args.add(@as(c_int, @intCast(width)));
++        args.add(@as(c_int, @intCast(vocab)));
++        args.add(out_conf);
++        try cuda.launch.launch(fc.conf_finalize, .{ .grid = .{ .x = @intCast(S * width), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++    }
++
+     /// Bytes of device scratch `statsSplit` needs for `rows` rows of C columns.
+     pub fn splitScratch(rows: usize, C: usize) usize {
+         const chunks = std.math.divCeil(usize, C, chunk) catch unreachable;
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 51d95b73..be32d9cf 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -199,7 +199,7 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v9-p0044\x00");
++        h.update("dsv41-calib-v10-p0049\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+@@ -261,6 +261,7 @@ pub const Served = struct {
+             "TF_DSV41_MARKOV_ANCHOR",
+             "TF_DSV41_MARKOV_PARTS",
+             "TF_DSV41_MARKOV_TAIL",
++            "TF_DSV41_MARKOV_FULL",
+         };
+         const env = @import("sys").environment;
+         for (keys) |k| {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 0baa25e1..a862dd47 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -135,6 +135,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_CACHE", .scope = .dsv41, .kind = .u32, .forms = "a whole Engram record count a layer from 0 to 4294967295 (default 4194304)" },
+     .{ .name = "TF_DSV41_MARKOV_GPU", .scope = .metal, .kind = .flag, .forms = "0 or 1 (0 draws DSpark drafts on the host from each row's 64 best logits; default 1)" },
+     .{ .name = "TF_DSV41_MARKOV_TOPK", .scope = .metal, .kind = .u32, .max = 256, .forms = "0 (full-vocab GPU chain only) or 1 to 256 top-K candidates for filtered GPU Markov sampling (default 64)" },
++    .{ .name = "TF_DSV41_MARKOV_FULL", .scope = .dsv41, .kind = .u32, .max = 2, .forms = "0 (off), 1 (FULL3), or 2 (FULL3+FULL5 graphed two-rank full-vocab Markov-Gumbel chain; default 2)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
+     .{ .name = "TF_DSV41_FRONT_STAGE", .scope = .dsv41, .kind = .flag, .trim = " \t\r\n", .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_FRONT_ONCE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.43.0
+

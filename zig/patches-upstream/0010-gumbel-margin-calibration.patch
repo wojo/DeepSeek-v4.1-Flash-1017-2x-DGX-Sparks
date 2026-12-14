@@ -1,0 +1,655 @@
+From 6aa50a67ca29efda9d0d954a60c7382c6b9b0c94 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:09:17 +0200
+Subject: [PATCH] 0010: coupled-Gumbel margin-aware survival pricing for
+ non-greedy T>0 speculative depth
+
+---
+ zig/kernels/cuda/deepseek_v41/sampling.cu     | 35 ++++++++++++-
+ zig/src/families/deepseek_v41/draft/calib.zig | 44 ++++++++++++++--
+ zig/src/families/deepseek_v41/draft/depth.zig | 51 ++++++++++++++-----
+ zig/src/families/deepseek_v41/draft/iface.zig |  4 +-
+ .../deepseek_v41/draft/lane_owner.zig         |  6 ++-
+ zig/src/families/deepseek_v41/draft/lanes.zig | 21 +++++---
+ .../families/deepseek_v41/draft/policy.zig    |  3 +-
+ zig/src/families/deepseek_v41/draft/spec.zig  |  8 ++-
+ zig/src/families/deepseek_v41/dspark_dev.zig  | 25 ++++++---
+ .../deepseek_v41/dspark_slots_device.zig      |  4 ++
+ .../deepseek_v41/sampling_kernels.zig         |  3 +-
+ zig/src/platform/environment_dsv41_rules.zig  |  1 +
+ 12 files changed, 167 insertions(+), 38 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index 102c21b3..0cef874d 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -651,7 +651,7 @@ dsv41_draft_chain(const float* __restrict__ gathered, int W, int k, int n, int g
+                   const unsigned short* __restrict__ hid, const float* __restrict__ cw,
+                   int D, int R, int has_conf,
+                   const dsv41_sampling_gpu::DraftChainSlot* __restrict__ slots,
+-                  int* __restrict__ out_draft, float* __restrict__ out_conf) {
++                  int* __restrict__ out_draft, float* __restrict__ out_conf, float* __restrict__ out_margin) {
+     using namespace dsv41_sampling_gpu;
+     __shared__ float s_w1[512];
+     __shared__ float s_hp[16];
+@@ -765,6 +765,7 @@ dsv41_draft_chain(const float* __restrict__ gathered, int W, int k, int n, int g
+                 if (s_redu[3] > bk) bk = s_redu[3];
+                 const int tok = (bk != 0ull) ? (int)(0xFFFFFFFFull - (bk & 0xFFFFFFFFull)) : prev;
+                 out_draft[(long long)s * n + i] = tok;
++                if (out_margin) out_margin[(long long)s * n + i] = -1.f;
+                 s_prev = tok;
+             }
+             __syncthreads();
+@@ -797,6 +798,7 @@ dsv41_draft_chain(const float* __restrict__ gathered, int W, int k, int n, int g
+         if (live == 0) {
+             if (tid == 0) {
+                 out_draft[(long long)s * n + i] = prev;
++                if (out_margin) out_margin[(long long)s * n + i] = -1.f;
+                 s_prev = prev;
+             }
+             __syncthreads();
+@@ -863,7 +865,8 @@ dsv41_draft_chain(const float* __restrict__ gathered, int W, int k, int n, int g
+ 
+         const int keep = s_keep;
+         const unsigned long long base = gb_key_base(pr.seed, pr.pos0 + (unsigned long long)i);
+-        double my_sc = -__longlong_as_double(0x7FF0000000000000LL);
++        const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++        double my_sc = neg_inf;
+         int my_j = keep;
+         if (tid < keep) {
+             const unsigned long long kk_key = s_keys[tid];
+@@ -871,6 +874,7 @@ dsv41_draft_chain(const float* __restrict__ gathered, int W, int k, int n, int g
+             my_sc = (double)gb_key_val(kk_key) / tt - log(-log(gb_uniform(base, id)));
+             my_j = tid;
+         }
++        s_prob[tid] = my_sc;
+         for (int o = 16; o > 0; o >>= 1) {
+             const double osc = __shfl_xor_sync(0xFFFFFFFFu, my_sc, o);
+             const int oj = __shfl_xor_sync(0xFFFFFFFFu, my_j, o);
+@@ -895,8 +899,35 @@ dsv41_draft_chain(const float* __restrict__ gathered, int W, int k, int n, int g
+             const int tok = (bj < keep) ? (int)(0xFFFFFFFFull - (s_keys[bj] & 0xFFFFFFFFull)) : prev;
+             out_draft[(long long)s * n + i] = tok;
+             s_prev = tok;
++            s_keep = bj;  // broadcast winning index for runner-up margin reduction
++            s_redd[0] = bsc;
+         }
+         __syncthreads();
++        if (out_margin) {
++            const int bj = s_keep;
++            double sec = (tid < keep && tid != bj) ? s_prob[tid] : neg_inf;
++            for (int o = 16; o > 0; o >>= 1) {
++                const double osec = __shfl_xor_sync(0xFFFFFFFFu, sec, o);
++                if (osec > sec) sec = osec;
++            }
++            if (lane == 0) s_redd[warp] = sec;
++            __syncthreads();
++            if (tid == 0) {
++                float margin = -1.f;
++                if (keep <= 1) {
++                    margin = 20.f;
++                } else {
++                    double s2 = s_redd[0];
++                    if (s_redd[1] > s2) s2 = s_redd[1];
++                    if (s_redd[2] > s2) s2 = s_redd[2];
++                    if (s_redd[3] > s2) s2 = s_redd[3];
++                    const double m = s_prob[bj] - s2;
++                    margin = (m > 20.0) ? 20.f : ((m < 0.0) ? 0.f : (float)m);
++                }
++                out_margin[(long long)s * n + i] = margin;
++            }
++            __syncthreads();
++        }
+         prev = s_prev;
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/draft/calib.zig b/zig/src/families/deepseek_v41/draft/calib.zig
+index 6871161a..cc2d1fd7 100644
+--- a/zig/src/families/deepseek_v41/draft/calib.zig
++++ b/zig/src/families/deepseek_v41/draft/calib.zig
+@@ -7,11 +7,26 @@ pub const prior = 2.0; // the factor's prior weight, in units of summed probabil
+ pub const f_min = 0.2;
+ pub const f_max = 3.0;
+ pub const q_max = 0.995; // a calibrated chance never reaches 1
++pub const m_bins = 4;
++pub const m_prior = 2.5;
++pub const m_min = 0.30;
++pub const m_max = 2.20;
++
++/// Coupled-Gumbel score margin bin (s_(1) - s_(2)): [0, 0.4), [0.4, 1.2), [1.2, 2.5), [2.5, +inf).
++pub fn marginBin(m: f64) usize {
++    if (m < 0.4) return 0;
++    if (m < 1.2) return 1;
++    if (m < 2.5) return 2;
++    return 3;
++}
+ 
+-/// Per draft position: decayed kept drafts and summed confidences.
++/// Per draft position: decayed kept drafts and summed confidences, plus residual coupled-Gumbel margin bins.
+ pub const Calibration = struct {
+     kept: []f64,
+     prob: []f64,
++    m_kept: [m_bins]f64 = @splat(0.0),
++    m_pred: [m_bins]f64 = @splat(0.0),
++    margin_on: bool = true,
+ 
+     pub fn init(gpa: Allocator, positions: usize) !Calibration {
+         const kept = try gpa.alloc(f64, positions);
+@@ -19,7 +34,7 @@ pub const Calibration = struct {
+         const prob = try gpa.alloc(f64, positions);
+         @memset(kept, 0.0);
+         @memset(prob, 0.0);
+-        return .{ .kept = kept, .prob = prob };
++        return .{ .kept = kept, .prob = prob, .margin_on = @import("sys").environment.read(bool, "TF_DSV41_MARGIN_CAL", true) catch true };
+     }
+ 
+     pub fn deinit(c: *Calibration, gpa: Allocator) void {
+@@ -37,12 +52,35 @@ pub const Calibration = struct {
+         return @min(@max(p, 0.0) * c.factor(j), q_max);
+     }
+ 
++    pub fn marginFactor(c: Calibration, m: f64) f64 {
++        if (!c.margin_on or m < 0.0) return 1.0;
++        const b = marginBin(m);
++        return @min(@max((c.m_kept[b] + m_prior) / (c.m_pred[b] + m_prior), m_min), m_max);
++    }
++
++    /// Draft j's calibrated chance incorporating the realized coupled-Gumbel margin `m` (m < 0: unchanged).
++    pub fn qWithMargin(c: Calibration, j: usize, p: f64, m: f64) f64 {
++        return @min(c.q(j, p) * c.marginFactor(m), q_max);
++    }
++
+     /// A verified window: its drafts' confidences, `keep` the rows committed (1 + drafts kept).
+     pub fn record(c: *Calibration, probs: []const f64, keep: usize) void {
++        c.recordWithMargin(probs, &.{}, keep);
++    }
++
++    /// Like `record`, also updating residual coupled-Gumbel margin bins on verified prefix positions only.
++    pub fn recordWithMargin(c: *Calibration, probs: []const f64, margins: []const f64, keep: usize) void {
+         for (probs[0..@min(probs.len, c.kept.len)], 0..) |p, j| {
+             if (j >= keep) break;
+-            c.kept[j] = c.kept[j] * decay + (if (j + 1 < keep) @as(f64, 1.0) else 0.0);
++            const hit: f64 = if (j + 1 < keep) 1.0 else 0.0;
++            const base_pred = c.q(j, p);
++            c.kept[j] = c.kept[j] * decay + hit;
+             c.prob[j] = c.prob[j] * decay + @max(p, 0.0);
++            if (c.margin_on and j < margins.len and margins[j] >= 0.0) {
++                const b = marginBin(margins[j]);
++                c.m_kept[b] = c.m_kept[b] * decay + hit;
++                c.m_pred[b] = c.m_pred[b] * decay + base_pred;
++            }
+         }
+     }
+ };
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 3d9c76a5..7af2451e 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -80,11 +80,12 @@ pub const Ring = struct {
+     }
+ };
+ 
+-const First = struct { token: u32, p: f64 };
++const First = struct { token: u32, p: f64, m: f64 = -1.0 };
+ 
+ pub const Slot = struct {
+     rounds: Ring = .{},
+     used: [slot_rows]f64 = undefined, // this window's confidences
++    used_margin: [slot_rows]f64 = @splat(-1.0), // coupled-Gumbel margins for this window
+     used_len: usize = 0,
+     drafted: bool = false,
+     sampled: bool = false,
+@@ -95,8 +96,15 @@ pub const Slot = struct {
+     ms: ?f64 = null, // a tree round's modelled ms
+ 
+     fn use(st: *Slot, conf: []const f64) void {
++        st.useWithMargin(conf, &.{});
++    }
++
++    fn useWithMargin(st: *Slot, conf: []const f64, margins: []const f64) void {
+         st.used_len = @min(conf.len, slot_rows);
+         @memcpy(st.used[0..st.used_len], conf[0..st.used_len]);
++        @memset(st.used_margin[0..st.used_len], -1.0);
++        const ml = @min(margins.len, st.used_len);
++        @memcpy(st.used_margin[0..ml], margins[0..ml]);
+     }
+ };
+ 
+@@ -178,6 +186,10 @@ pub const Depth = struct {
+ 
+     /// `choose` parameterized by whether the slot's sampling regime is stochastic (T>0).
+     pub fn chooseFor(d: *Depth, slot: u32, conf: []const f64, most: usize, alone: bool, first: ?u32, is_sampled: bool) !usize {
++        return d.chooseForMargin(slot, conf, &.{}, most, alone, first, is_sampled);
++    }
++
++    pub fn chooseForMargin(d: *Depth, slot: u32, conf: []const f64, margins: []const f64, most: usize, alone: bool, first: ?u32, is_sampled: bool) !usize {
+         const top = @min(@min(most, conf.len), d.set.cap);
+         const st = try d.state(slot);
+         st.first = null;
+@@ -193,14 +205,17 @@ pub const Depth = struct {
+         if (d.set.mode == .cost) {
+             const cal = d.calForConst(is_sampled);
+             var qs: [slot_rows]f64 = undefined;
+-            for (conf[0..top], qs[0..top], 0..) |p, *q, j| q.* = cal.q(j, p);
++            for (conf[0..top], qs[0..top], 0..) |p, *q, j| {
++                const m: f64 = if (is_sampled and j < margins.len) margins[j] else -1.0;
++                q.* = cal.qWithMargin(j, p, m);
++            }
+             const lo = d.least(alone, first);
+             const r = try d.rate(slot);
+             k = @max(lo, @min(bestK(qs[0..top], d.costs.verify, r, lo).k, top));
+             st.q1 = qs[0];
+-            if (k == 0) st.first = .{ .token = first.?, .p = conf[0] };
++            if (k == 0) st.first = .{ .token = first.?, .p = conf[0], .m = if (is_sampled and margins.len > 0) margins[0] else -1.0 };
+         }
+-        st.use(conf[0..k]);
++        st.useWithMargin(conf[0..k], if (is_sampled) margins else &.{});
+         st.drafted = true;
+         return k;
+     }
+@@ -245,7 +260,7 @@ pub const Depth = struct {
+         return st.rounds.sums().tokens / @as(f64, @floatFromInt(st.rounds.len));
+     }
+ 
+-    pub const Ask = struct { slot: u32, conf: []const f64, most: usize, first: ?u32 = null, position: u64 = std.math.maxInt(u64), sampled: bool = false };
++    pub const Ask = struct { slot: u32, conf: []const f64, margin: []const f64 = &.{}, most: usize, first: ?u32 = null, position: u64 = std.math.maxInt(u64), sampled: bool = false };
+ 
+     fn eligible(d: *Depth, a: Ask) !bool {
+         const st = try d.state(a.slot);
+@@ -285,7 +300,10 @@ pub const Depth = struct {
+             const active = try d.expandable(a, k);
+             const top = if (active) top_available else k;
+             const cal = d.calForConst(a.sampled);
+-            for (a.conf[0..top], q[0..top], 0..) |p, *out, j| out.* = cal.q(j, p);
++            for (a.conf[0..top], q[0..top], 0..) |p, *out, j| {
++                const m: f64 = if (a.sampled and j < a.margin.len) a.margin[j] else -1.0;
++                out.* = cal.qWithMargin(j, p, m);
++            }
+             s.* = .{ .qs = q[0..top], .least = k, .top = top };
+         }
+         const n = asks.len + other_windows;
+@@ -294,7 +312,7 @@ pub const Depth = struct {
+         if (added == 0) return;
+         d.expanded_rounds += 1;
+         d.expanded_rows += added;
+-        for (asks, ks) |a, k| (try d.state(a.slot)).use(a.conf[0..k]);
++        for (asks, ks) |a, k| (try d.state(a.slot)).useWithMargin(a.conf[0..k], if (a.sampled) a.margin else &.{});
+     }
+ 
+     /// Every DSpark slot's k of one round, together; `others`: rows of the round's other windows. Writes `ks`.
+@@ -302,7 +320,7 @@ pub const Depth = struct {
+         d.close();
+         const alone = (alone_in orelse (asks.len == 1 and other_windows == 0)) and asks.len == 1 and other_windows == 0;
+         if (d.set.joint == 0 or d.set.mode == .static or alone or asks.len + other_windows <= 1) {
+-            for (asks, ks) |a, *k| k.* = try d.chooseFor(a.slot, a.conf, a.most, alone, a.first, a.sampled);
++            for (asks, ks) |a, *k| k.* = try d.chooseForMargin(a.slot, a.conf, a.margin, a.most, alone, a.first, a.sampled);
+             // Exact-row single windows have no paid padding to spend.
+             return;
+         }
+@@ -321,7 +339,10 @@ pub const Depth = struct {
+             st.ms = null;
+             st.sampled = a.sampled;
+             const cal = d.calForConst(a.sampled);
+-            for (a.conf[0..t.*], qb[0..t.*], 0..) |p, *q, j| q.* = cal.q(j, p);
++            for (a.conf[0..t.*], qb[0..t.*], 0..) |p, *q, j| {
++                const m: f64 = if (a.sampled and j < a.margin.len) a.margin[j] else -1.0;
++                q.* = cal.qWithMargin(j, p, m);
++            }
+             st.q1 = if (t.* > 0) qb[0] else null;
+             s.* = .{ .qs = qb[0..t.*], .least = if (t.* == 0 or (two and d.set.skip and a.first != null)) 0 else 1, .top = t.* };
+         }
+@@ -342,10 +363,10 @@ pub const Depth = struct {
+         var zero: u64 = 0;
+         for (asks, ks, tops) |a, k, t| {
+             const st = try d.state(a.slot);
+-            st.use(a.conf[0..k]);
++            st.useWithMargin(a.conf[0..k], if (a.sampled) a.margin else &.{});
+             st.drafted = t > 0;
+             if (k == 0 and t > 0) {
+-                st.first = .{ .token = a.first.?, .p = a.conf[0] };
++                st.first = .{ .token = a.first.?, .p = a.conf[0], .m = if (a.sampled and a.margin.len > 0) a.margin[0] else -1.0 };
+                 zero += 1;
+             }
+             rows += 1 + k;
+@@ -400,8 +421,10 @@ pub const Depth = struct {
+         const got: f64 = @floatFromInt(tokens orelse keep);
+         try d.acc.append(d.gpa, .{ .slot = slot, .tokens = got, .rows = rows, .drafted = st.drafted });
+         if (st.drafted) {
+-            const used = st.used[0..@min(st.used_len, rows -| 1)];
+-            d.calFor(st.sampled).record(used, keep);
++            const ul = @min(st.used_len, rows -| 1);
++            const used = st.used[0..ul];
++            const used_m = st.used_margin[0..ul];
++            d.calFor(st.sampled).recordWithMargin(used, used_m, keep);
+             d.stats.rounds += 1;
+             if (st.first == null) d.stats.add(st.q1, used.len, keep, if (used.len > 0) keep > 1 else null);
+         }
+@@ -423,7 +446,7 @@ pub const Depth = struct {
+         st.first = null;
+         if (st.rows != 1 or st.keep != 1) return;
+         const kept = token == f.token;
+-        d.calFor(st.sampled).record(&.{f.p}, if (kept) 2 else 1);
++        d.calFor(st.sampled).recordWithMargin(&.{f.p}, &.{f.m}, if (kept) 2 else 1);
+         d.stats.zero += 1;
+         d.stats.add(st.q1, 0, 1, kept);
+     }
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index 31447ba9..85a6bfab 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -185,8 +185,8 @@ pub const Target = struct {
+ /// One slot of a DSpark pass: its anchor (the pending token) at P and the keyed draft parameters.
+ pub const Ask = struct { slot: u32, anchor: u32, start: u64, params: dspark.Params };
+ 
+-/// One slot's pass results: `block` drafts and confidences; for trees also candidates and pre-Markov base logits.
+-pub const Proposal = struct { drafts: []u32, conf: []f32, cand: ?[]i32 = null, base: ?[]f32 = null };
++/// One slot's pass results: `block` drafts and confidences; optional coupled-Gumbel margins; for trees also candidates and pre-Markov base logits.
++pub const Proposal = struct { drafts: []u32, conf: []f32, margin: ?[]f32 = null, cand: ?[]i32 = null, base: ?[]f32 = null };
+ 
+ pub const Pass = struct {
+     ptr: *anyopaque,
+diff --git a/zig/src/families/deepseek_v41/draft/lane_owner.zig b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+index eab32191..82d647ee 100644
+--- a/zig/src/families/deepseek_v41/draft/lane_owner.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_owner.zig
+@@ -24,6 +24,9 @@ pub fn init(gpa: std.mem.Allocator, target: iface.Target, pass: iface.Pass, pric
+     errdefer gpa.free(drafts);
+     const conf = try gpa.alloc(f32, opts.slots * b);
+     errdefer gpa.free(conf);
++    const margin = try gpa.alloc(f32, opts.slots * b);
++    errdefer gpa.free(margin);
++    @memset(margin, -1.0);
+     const cand = try gpa.alloc(i32, opts.slots * b * c);
+     errdefer gpa.free(cand);
+     const base = try gpa.alloc(f32, opts.slots * b * c);
+@@ -34,7 +37,7 @@ pub fn init(gpa: std.mem.Allocator, target: iface.Target, pass: iface.Pass, pric
+     const draft_temp_scale = if (opts.draft_temp_scale != 1.0) opts.draft_temp_scale else try @import("dspark.zig").draftTempScale();
+     const draft_temp_adapt = opts.draft_temp_adapt or try @import("dspark.zig").draftTempAdapt();
+     if (draft_temp_scale != 1.0) std.log.info("dsv41 draft_temp_scale: {d:.3} (adapt={s}, 0 = greedy draft, 1 = unchanged)", .{ draft_temp_scale, if (draft_temp_adapt) "ema" else "static" });
+-    x.* = .{ .gpa = gpa, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .cand = cand, .base = base, .by_slot = by_slot, .draft_temp_scale = draft_temp_scale, .draft_temp_adapt = draft_temp_adapt };
++    x.* = .{ .gpa = gpa, .target = target, .pass = pass, .opts = opts, .policy = policy, .scratch = std.heap.ArenaAllocator.init(gpa), .drafts = drafts, .conf = conf, .margin = margin, .cand = cand, .base = base, .by_slot = by_slot, .draft_temp_scale = draft_temp_scale, .draft_temp_adapt = draft_temp_adapt };
+     x.policy.owner = x;
+     var spec_opts = opts.spec;
+     spec_opts.draft_temp_scale = draft_temp_scale;
+@@ -55,6 +58,7 @@ pub fn deinit(x: *ln.Lanes) void {
+     x.scratch.deinit();
+     x.gpa.free(x.drafts);
+     x.gpa.free(x.conf);
++    x.gpa.free(x.margin);
+     x.gpa.free(x.cand);
+     x.gpa.free(x.base);
+     if (x.spec) |*sp| sp.deinit();
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index d05a6cf3..ad2522fb 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -41,6 +41,7 @@ pub const St = struct {
+     first_row: lanes.logprob.Row = undefined,
+     held: [max_block]u32 = undefined, // the last pass's drafts (the main chain)
+     conf: [max_block]f64 = undefined,
++    margin: [max_block]f64 = @splat(-1.0), // coupled-Gumbel score margin s_(1) - s_(2) for T>0; <0 if unavailable
+     n: u32 = 0, // drafts held (0: none this round)
+     start: u64 = 0, // the pending token's position when they were drafted
+     sib: [tree.max_siblings]tree.Sibling = undefined,
+@@ -73,6 +74,7 @@ pub const Lanes = struct {
+     // a pass's buffers, sized for opts.slots
+     drafts: []u32,
+     conf: []f32,
++    margin: []f32,
+     cand: []i32,
+     base: []f32,
+     draft_temp_scale: f64 = 1.0,
+@@ -517,12 +519,16 @@ pub const Lanes = struct {
+         const c = x.opts.shape.candidates;
+         const markov = if (x.opts.siblings > 0) x.pass.markov() else null;
+         const props = try a.alloc(iface.Proposal, n);
+-        for (props, 0..) |*p, i| p.* = .{
+-            .drafts = x.drafts[i * b ..][0..b],
+-            .conf = x.conf[i * b ..][0..b],
+-            .cand = if (markov != null) x.cand[i * b * c ..][0 .. b * c] else null,
+-            .base = if (markov != null) x.base[i * b * c ..][0 .. b * c] else null,
+-        };
++        for (props, 0..) |*p, i| {
++            @memset(x.margin[i * b ..][0..b], -1.0);
++            p.* = .{
++                .drafts = x.drafts[i * b ..][0..b],
++                .conf = x.conf[i * b ..][0..b],
++                .margin = x.margin[i * b ..][0..b],
++                .cand = if (markov != null) x.cand[i * b * c ..][0 .. b * c] else null,
++                .base = if (markov != null) x.base[i * b * c ..][0 .. b * c] else null,
++            };
++        }
+         const took = if (x.spec) |*sp| sp.take(asks[0..n], props) else false;
+         if (!took) try x.pass.propose(asks[0..n], props);
+         // draft-end warm: the pending row and every drafted one, before the depth cuts them
+@@ -540,6 +546,9 @@ pub const Lanes = struct {
+             st.n = @min(d, b);
+             @memcpy(st.held[0..st.n], p.drafts[0..st.n]);
+             for (st.conf[0..st.n], p.conf[0..st.n]) |*q, f| q.* = f;
++            if (p.margin) |mg| {
++                for (st.margin[0..st.n], mg[0..st.n]) |*q, f| q.* = f;
++            } else @memset(st.margin[0..st.n], -1.0);
+             st.conf_ema = dspark.updateConfEma(st.conf_ema, p.conf[0..st.n]);
+             if (markov) |m| try @import("lanes_siblings.zig").siblings(x.opts, a, st, m, p, ask);
+         }
+diff --git a/zig/src/families/deepseek_v41/draft/policy.zig b/zig/src/families/deepseek_v41/draft/policy.zig
+index 61cfa925..a3d2c7cc 100644
+--- a/zig/src/families/deepseek_v41/draft/policy.zig
++++ b/zig/src/families/deepseek_v41/draft/policy.zig
+@@ -88,7 +88,8 @@ pub const Policy = struct {
+             }
+             const main = @min(st.?.n, w.rows - 1);
+             const conf = try arena.dupe(f64, st.?.conf[0..main]);
+-            try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
++            const margin = try arena.dupe(f64, st.?.margin[0..main]);
++            try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .margin = margin, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
+             try at.append(arena, i);
+         }
+         if (p.depth.set.plain_streams > 0 and windows.len >= p.depth.set.plain_streams) {
+diff --git a/zig/src/families/deepseek_v41/draft/spec.zig b/zig/src/families/deepseek_v41/draft/spec.zig
+index e4ba30b4..6c1eb469 100644
+--- a/zig/src/families/deepseek_v41/draft/spec.zig
++++ b/zig/src/families/deepseek_v41/draft/spec.zig
+@@ -100,13 +100,14 @@ pub const Spec = struct {
+     /// its proposals, in launch order (sized for every slot)
+     drafts: []u32,
+     conf: []f32,
++    margin: []f32,
+     cand: []i32,
+     base: []f32,
+     trees: bool = false, // the live pass gathered candidates and base logits
+     stats: Stats = .{},
+ 
+     pub fn init(gpa: Allocator, settings: Settings, slots: usize, block: usize, candidates: usize) !Spec {
+-        var s: Spec = .{ .gpa = gpa, .settings = settings, .block = block, .cands = candidates, .rate = &.{}, .skipped = &.{}, .gen = &.{}, .wins = &.{}, .asks = &.{}, .drafts = &.{}, .conf = &.{}, .cand = &.{}, .base = &.{} };
++        var s: Spec = .{ .gpa = gpa, .settings = settings, .block = block, .cands = candidates, .rate = &.{}, .skipped = &.{}, .gen = &.{}, .wins = &.{}, .asks = &.{}, .drafts = &.{}, .conf = &.{}, .margin = &.{}, .cand = &.{}, .base = &.{} };
+         errdefer s.deinit();
+         s.rate = try gpa.alloc(f64, slots);
+         @memset(s.rate, 1.0);
+@@ -119,6 +120,8 @@ pub const Spec = struct {
+         s.asks = try gpa.alloc(iface.Ask, slots);
+         s.drafts = try gpa.alloc(u32, slots * block);
+         s.conf = try gpa.alloc(f32, slots * block);
++        s.margin = try gpa.alloc(f32, slots * block);
++        @memset(s.margin, -1.0);
+         s.cand = try gpa.alloc(i32, slots * block * candidates);
+         s.base = try gpa.alloc(f32, slots * block * candidates);
+         return s;
+@@ -133,6 +136,7 @@ pub const Spec = struct {
+         gpa.free(s.asks);
+         gpa.free(s.drafts);
+         gpa.free(s.conf);
++        gpa.free(s.margin);
+         gpa.free(s.cand);
+         gpa.free(s.base);
+     }
+@@ -215,6 +219,7 @@ pub const Spec = struct {
+         for (out, 0..) |*p, i| p.* = .{
+             .drafts = s.drafts[i * b ..][0..b],
+             .conf = s.conf[i * b ..][0..b],
++            .margin = s.margin[i * b ..][0..b],
+             .cand = if (trees) s.cand[i * b * c ..][0 .. b * c] else null,
+             .base = if (trees) s.base[i * b * c ..][0 .. b * c] else null,
+         };
+@@ -293,6 +298,7 @@ pub const Spec = struct {
+             } else unreachable;
+             @memcpy(o.drafts[0..b], s.drafts[i * b ..][0..b]);
+             @memcpy(o.conf[0..b], s.conf[i * b ..][0..b]);
++            if (o.margin) |mg| @memcpy(mg[0..b], s.margin[i * b ..][0..b]);
+             if (o.cand) |cd| @memcpy(cd[0 .. b * c], s.cand[i * b * c ..][0 .. b * c]);
+             if (o.base) |bs| @memcpy(bs[0 .. b * c], s.base[i * b * c ..][0 .. b * c]);
+         }
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 9e6f5d9b..d64b8dfd 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -336,6 +336,8 @@ pub const Chain = struct {
+     cuda_fns: ?dk.sampling.Functions = null,
+     slots_dev: ?cuda.DeviceBuffer = null,
+     slots_host: ?cuda.HostBuffer = null,
++    margin_dev: ?cuda.DeviceBuffer = null,
++    has_margin: bool = false,
+ 
+     /// Rounds whose drafts are also chained on the host and compared (the device path's own check passes come first).
+     pub const check_rounds = 8;
+@@ -374,13 +376,16 @@ pub const Chain = struct {
+                 if (fns.draft_chain_fn != null) {
+                     const sb = slots * @sizeOf(dk.sampling.Functions.DraftChainSlot);
+                     var sd = cuda.DeviceBuffer.alloc(r.d, @max(sb, 256)) catch null;
+-                    const sh = if (sd != null) (cuda.HostBuffer.alloc(r.d, @max(sb, 256)) catch null) else null;
+-                    if (sd != null and sh != null) {
++                    var sh = if (sd != null) (cuda.HostBuffer.alloc(r.d, @max(sb, 256)) catch null) else null;
++                    const md = if (sh != null) (cuda.DeviceBuffer.alloc(r.d, @max(4 * slots * n, 256)) catch null) else null;
++                    if (sd != null and sh != null and md != null) {
+                         x.cuda_fns = fns;
+                         x.slots_dev = sd;
+                         x.slots_host = sh;
+-                        std.log.scoped(.dsv41).info("draft chain: native CUDA kernel enabled (direct gathered read, 0 layout 2D copies)", .{});
++                        x.margin_dev = md;
++                        std.log.scoped(.dsv41).info("draft chain: native CUDA kernel enabled (direct gathered read, 0 layout 2D copies, Gumbel margins)", .{});
+                     } else {
++                        if (sh) |*b| b.free();
+                         if (sd) |*b| b.free();
+                         fns.unload();
+                     }
+@@ -393,7 +398,7 @@ pub const Chain = struct {
+     }
+ 
+     fn hostBytes(n: usize, slots: usize) usize {
+-        return slots * (32 + 4 + 12) + 2 * slots * n * 4;
++        return slots * (32 + 4 + 12) + 3 * slots * n * 4;
+     }
+ 
+     pub fn useCuda(x: *const Chain) bool {
+@@ -405,6 +410,7 @@ pub const Chain = struct {
+         if (x.cuda_fns) |*f| f.unload();
+         if (x.slots_dev) |*b| b.free();
+         if (x.slots_host) |*b| b.free();
++        if (x.margin_dev) |*b| b.free();
+         for (&x.bufs) |*b| b.free();
+         x.host.free();
+         x.arena.deinit();
+@@ -450,13 +456,16 @@ pub const Chain = struct {
+         if (x.off or S == 0) return false;
+         if (S > x.slots) return error.Slots;
+         if (x.useCuda() and cfg.dspark_markov_rank <= 512) {
++            x.has_margin = true;
+             x.issueNative(r, cfg, gathered, world, k, group, anchors, params) catch |e| {
+                 x.off = true;
++                x.has_margin = false;
+                 x.stats.failed += 1;
+                 std.log.err("draft chain on the device (CUDA): the launch failed ({t}); the host's chain from here on", .{e});
+                 return false;
+             };
+         } else {
++            x.has_margin = false;
+             const a = stageArgs(x.host.bytes, x.slots, anchors, params);
+             x.issue(r, cfg, w, o, S, a) catch |e| {
+                 x.off = true;
+@@ -492,10 +501,11 @@ pub const Chain = struct {
+         const w1 = (r.weights.get("dspark.markov.w1") orelse return error.NoWeight).ptr;
+         const w2 = (r.weights.get("dspark.markov.w2") orelse return error.NoWeight).ptr;
+         const cw: u64 = if (x.conf) (r.weights.get("dspark.conf") orelse return error.NoWeight).ptr else 0;
+-        try x.cuda_fns.?.draftChain(r.stream, gathered, world, k, x.n, group, S, w1, w2, x.bufs[2].ptr, cw, x.hidden, cfg.dspark_markov_rank, x.conf, x.slots_dev.?.ptr, x.bufs[6].ptr, x.bufs[7].ptr);
++        try x.cuda_fns.?.draftChain(r.stream, gathered, world, k, x.n, group, S, w1, w2, x.bufs[2].ptr, cw, x.hidden, cfg.dspark_markov_rank, x.conf, x.slots_dev.?.ptr, x.bufs[6].ptr, x.bufs[7].ptr, x.margin_dev.?.ptr);
+         const res = x.results();
+         try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(res.draft.ptr), x.bufs[6].ptr, 4 * S * x.n, s), "cuMemcpyDtoHAsync");
+         if (x.conf) try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(res.conf.ptr), x.bufs[7].ptr, 4 * S * x.n, s), "cuMemcpyDtoHAsync");
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(res.margin.ptr), x.margin_dev.?.ptr, 4 * S * x.n, s), "cuMemcpyDtoHAsync");
+     }
+ 
+     fn issue(x: *Chain, r: *run.Runner, cfg: anytype, w: anytype, o: anytype, S: usize, a: Args) !void {
+@@ -525,13 +535,14 @@ pub const Chain = struct {
+         return .{ .ipar = std.mem.sliceAsBytes(ipar[0 .. 4 * S]), .anchor = std.mem.sliceAsBytes(anchor[0..S]), .fpar = std.mem.sliceAsBytes(fpar[0 .. 3 * S]) };
+     }
+ 
+-    /// The pinned results (valid after the round's event): draft int32 [slots][n], conf fp32 [slots][n].
+-    pub fn results(x: *const Chain) struct { draft: []i32, conf: []f32 } {
++    /// The pinned results (valid after the round's event): draft int32 [slots][n], conf fp32 [slots][n], margin fp32 [slots][n].
++    pub fn results(x: *const Chain) struct { draft: []i32, conf: []f32, margin: []f32 } {
+         const base = x.slots * 48;
+         const m = x.slots * x.n;
+         return .{
+             .draft = @alignCast(std.mem.bytesAsSlice(i32, x.host.bytes[base..][0 .. 4 * m])),
+             .conf = @alignCast(std.mem.bytesAsSlice(f32, x.host.bytes[base + 4 * m ..][0 .. 4 * m])),
++            .margin = @alignCast(std.mem.bytesAsSlice(f32, x.host.bytes[base + 8 * m ..][0 .. 4 * m])),
+         };
+     }
+ };
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index c81e9350..b212d7bf 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -325,6 +325,7 @@ pub fn devFinishRound(x: *SlotPass, asks: []const iface.Ask, out: []iface.Propos
+         const cd = x.cand[j * n * c ..][0 .. n * c];
+         const cv = x.cval[j * n * c ..][0 .. n * c];
+         try dspark.chain(scratch.allocator(), x.one.markov, cd, cv, c, a.anchor, a.params, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, o.drafts, o.conf);
++        if (o.margin) |mg| @memset(mg, -1.0);
+         if (o.cand) |t| {
+             if (t.len != cd.len) return error.CandidateWidth;
+             @memcpy(t, cd);
+@@ -378,6 +379,9 @@ pub fn chainResults(x: *SlotPass, ch: *dsd.Chain, asks: []const iface.Ask, out:
+         if (o.drafts.len != n or o.conf.len != n) return error.CandidateWidth;
+         for (o.drafts, res.draft[j * n ..][0..n]) |*t, v| t.* = @intCast(v);
+         if (ch.conf) @memcpy(o.conf, res.conf[j * n ..][0..n]) else @memset(o.conf, 0.5);
++        if (o.margin) |mg| {
++            if (ch.has_margin and mg.len == n) @memcpy(mg, res.margin[j * n ..][0..n]) else @memset(mg, -1.0);
++        }
+         if (o.cand) |t| {
+             if (t.len != n * c) return error.CandidateWidth;
+             @memcpy(t, x.cand[j * n * c ..][0 .. n * c]);
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 89f1baac..9b88ca62 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -199,7 +199,7 @@ pub const Functions = struct {
+         try cuda.launch.launch(gp.nucleus_choose, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
+-    pub fn draftChain(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, k: usize, n: usize, group: usize, S: usize, w1: u64, w2: u64, hid: u64, cw: u64, D: usize, R: usize, has_conf: bool, slots_dev: u64, out_draft: u64, out_conf: u64) !void {
++    pub fn draftChain(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, k: usize, n: usize, group: usize, S: usize, w1: u64, w2: u64, hid: u64, cw: u64, D: usize, R: usize, has_conf: bool, slots_dev: u64, out_draft: u64, out_conf: u64, out_margin: u64) !void {
+         const dc = f.draft_chain_fn orelse return error.NoDraftChain;
+         var args: cuda.Args = .{};
+         args.add(gathered);
+@@ -218,6 +218,7 @@ pub const Functions = struct {
+         args.add(slots_dev);
+         args.add(out_draft);
+         args.add(out_conf);
++        args.add(out_margin);
+         try cuda.launch.launch(dc, .{ .grid = .{ .x = @intCast(S), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 43697938..f4ab5af6 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -15,6 +15,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ATTN_SPLIT_SWA_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_DRAFT_CHAIN_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_MARGIN_CAL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_OWN_PREFILL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GRAPHS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.43.0
+

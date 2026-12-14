@@ -1,0 +1,278 @@
+From 267f891d584e3b7eb5d24805588efcc9e46672ab Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 09:34:22 +0200
+Subject: [PATCH 67/69] dsv41: 0067 backbone-only/min-rows gating for 0059 and
+ position-conditioned Markov tail scaling
+
+---
+ zig/src/families/deepseek_v41/block.zig       | 30 +++++++++++++------
+ zig/src/families/deepseek_v41/block_moe.zig   |  5 +++-
+ zig/src/families/deepseek_v41/branches.zig    | 10 +++++--
+ .../families/deepseek_v41/branches_test.zig   | 20 +++++++++++--
+ .../families/deepseek_v41/draft/dspark.zig    |  6 +++-
+ zig/src/families/deepseek_v41/dspark_dev.zig  |  4 ++-
+ .../families/deepseek_v41/serve_engine.zig    |  1 +
+ zig/src/platform/environment_dsv41_rules.zig  |  5 +++-
+ 8 files changed, 64 insertions(+), 17 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index fe77ec06..f4360c4f 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -63,8 +63,10 @@ pub const Options = struct {
+     mhc_defer_hold: bool = false,
+     /// TF_DSV41_COEF_LATE (with MHC_DEFER): a deferred coef launch moves to just before its sublayer's exchange
+     coef_late: bool = false,
+-    /// TF_DSV41_MHC_PROJ_DEFER (0059): ALL4 MIX=false boundary + single fused deferred proj_coef (0=off, 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch, 5=attn/down)
++    /// TF_DSV41_MHC_PROJ_DEFER (0059): ALL4 MIX=false boundary + single fused deferred proj_coef (0=off, 1..5=all, 11..15=backbone-only)
+     mhc_proj_defer: u8 = 0,
++    /// TF_DSV41_MHC_PROJ_MIN_ROWS (0059): minimum window rows n to activate 0059 (default 0)
++    mhc_proj_min_rows: i64 = 0,
+     /// TF_DSV41_MHC_PROJ_SPIN (0059): bounded tail spin cycles for proj_coef_kernel (default 2048)
+     mhc_proj_spin: i64 = 2048,
+     mhc_defer_hold_rows: i64 = 0,
+@@ -205,6 +207,7 @@ pub const Emitter = struct {
+     df_pending: bool = false,
+     /// TF_DSV41_COEF_LATE / 0059: index of a deferred coef/proj_coef launch not joined yet, placement flags
+     df_at: ?usize = null,
++    df_is_proj: bool = false,
+     df_which_attn: bool = false,
+     df_wob_at: ?usize = null,
+     df_mark_wob: bool = false,
+@@ -270,27 +273,34 @@ pub const Emitter = struct {
+         x.defer_join = e.df_join;
+         e.df_side = false;
+         e.df_join = false;
+-        if (e.o.mhc_proj_defer > 0 and e.marks == null) {
+-            try e.placeProjCoef(&x);
+-        } else if (e.o.coef_late and e.marks == null) {
+-            try e.lateCoef(&x);
++        if (e.marks == null) {
++            if ((x.defer_side and std.mem.eql(u8, x.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) or e.df_is_proj) {
++                try e.placeProjCoef(&x);
++            } else if (e.o.coef_late) {
++                try e.lateCoef(&x);
++            }
+         }
+         try e.out.append(e.a, x);
+     }
+ 
+     /// 0059: asymmetric placement for deferred proj_coef (precedence over legacy coef_late).
+-    /// Modes: 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch (compact fallback: wob), 5=attn/down.
++    /// Modes: 1..5 (all) or 11..15 (backbone-only): %10 => 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch (compact fallback: wob), 5=attn/down.
+     fn placeProjCoef(e: *Emitter, x: *const calls.Call) !void {
+         if (x.defer_side and std.mem.eql(u8, x.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) {
+             e.df_at = e.out.items.len;
++            e.df_is_proj = true;
+             e.df_wob_at = null;
+             return;
+         }
+-        const at = e.df_at orelse return;
++        const at = e.df_at orelse {
++            e.df_is_proj = false;
++            return;
++        };
++        const mode = e.o.mhc_proj_defer % 10;
+         if (e.df_mark_wob and e.df_wob_at == null) e.df_wob_at = e.out.items.len;
+         if (x.defer_join) {
+             // Mode 4 (exch/exch) hitting defer_join before exchange (e.g. DSpark ds_compact_final): fall back to before wo_b.
+-            if (e.o.mhc_proj_defer == 4 and e.df_which_attn) {
++            if (mode == 4 and e.df_which_attn) {
+                 if (e.df_wob_at) |wob_idx| {
+                     if (wob_idx > at) {
+                         const c = e.out.orderedRemove(at);
+@@ -300,12 +310,13 @@ pub const Emitter = struct {
+                 }
+             }
+             e.df_at = null;
++            e.df_is_proj = false;
+             e.df_wob_at = null;
+             return;
+         }
+-        const mode = e.o.mhc_proj_defer;
+         if (mode <= 1) {
+             e.df_at = null;
++            e.df_is_proj = false;
+             return;
+         }
+         if (x.side) return; // never relocate inside a branch side-stream region
+@@ -321,6 +332,7 @@ pub const Emitter = struct {
+         };
+         if (!match) return;
+         e.df_at = null;
++        e.df_is_proj = false;
+         e.df_wob_at = null;
+         const c = e.out.orderedRemove(at);
+         std.debug.assert(c.defer_side and !c.side and !c.fork and !c.join and !c.defer_join and c.begin == .none);
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 76e599b6..dbf495c1 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -61,7 +61,10 @@ pub fn mhcInto(e: *E, layer: ?u32, which: []const u8, mode: Mode, in_place: bool
+         .boundary => if (in_place) x else try e.spare(),
+     };
+     awaitCoefs(e);
+-    const use_proj_defer = (e.o.mhc_proj_defer > 0 and mode == .boundary and !in_place and layer != null and e.o.r1 and e.o.mhc_defer and !e.o.mhc_defer_hold);
++    const proj_mode = e.o.mhc_proj_defer % 10;
++    const proj_scope_ok = (e.o.mhc_proj_defer < 10) or (if (layer) |L| L < e.cfg.layers else false);
++    const proj_rows_ok = (e.n >= e.o.mhc_proj_min_rows);
++    const use_proj_defer = (proj_mode > 0 and proj_scope_ok and proj_rows_ok and mode == .boundary and !in_place and layer != null and e.o.r1 and e.o.mhc_defer and !e.o.mhc_defer_hold);
+     if (use_proj_defer) {
+         // 0059: main stream runs 40-CTA ALL4 MIX=false boundary (1x x/g reads, 0 fn16, 4.5 KiB SMEM);
+         // deferred stream runs single fused proj_coef_kernel on xout + fn16 with disjoint w.mhc.proj_cnt.
+diff --git a/zig/src/families/deepseek_v41/branches.zig b/zig/src/families/deepseek_v41/branches.zig
+index 297e91f1..0f994d04 100644
+--- a/zig/src/families/deepseek_v41/branches.zig
++++ b/zig/src/families/deepseek_v41/branches.zig
+@@ -71,11 +71,16 @@ pub fn coefLate() !bool {
+     return @import("sys").environment.read(bool, "TF_DSV41_COEF_LATE", false);
+ }
+ 
+-/// TF_DSV41_MHC_PROJ_DEFER (0059): 0=off, 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch, 5=attn/down.
++/// TF_DSV41_MHC_PROJ_DEFER (0059): 0=off, 1..5=all, 11..15=backbone-only (%10: 1=imm/imm, 2=attn/exch, 3=wob/exch, 4=exch/exch, 5=attn/down).
+ pub fn mhcProjDefer() !u8 {
+     return @import("sys").environment.read(u8, "TF_DSV41_MHC_PROJ_DEFER", 0);
+ }
+ 
++/// TF_DSV41_MHC_PROJ_MIN_ROWS (0059): minimum window rows n to activate 0059 (default 0).
++pub fn mhcProjMinRows() !i64 {
++    return @import("sys").environment.read(i64, "TF_DSV41_MHC_PROJ_MIN_ROWS", 0);
++}
++
+ /// TF_DSV41_MHC_PROJ_SPIN (0059): bounded spin cycles for deferred proj_coef_kernel tail (default 2048).
+ pub fn mhcProjSpin() !i64 {
+     return @import("sys").environment.read(i64, "TF_DSV41_MHC_PROJ_SPIN", 2048);
+@@ -119,6 +124,7 @@ pub fn install(gpa: std.mem.Allocator, f: *fwd.Forward, rank: u32) !?*Branches {
+         f.opts.mhc_defer_hold = try deferAt(get("TF_DSV41_MHC_DEFER_AT"));
+         f.opts.coef_late = (try coefLate());
+         f.opts.mhc_proj_defer = try mhcProjDefer();
++        f.opts.mhc_proj_min_rows = try mhcProjMinRows();
+         f.opts.mhc_proj_spin = try mhcProjSpin();
+         f.opts.mhc_defer_hold_rows = try deferAtRows(get("TF_DSV41_MHC_DEFER_AT_ROWS"));
+         r.dfr = &b.deferred.?;
+@@ -127,7 +133,7 @@ pub fn install(gpa: std.mem.Allocator, f: *fwd.Forward, rank: u32) !?*Branches {
+         if (s.on and s.prio == .main) if (!quiet) log.warn("branches: TF_DSV41_BRANCHES_PRIO=main raises the main stream, the model's own here: run as equal", .{});
+         if (s.on) log.info("branches: the indexer / compressor on a side stream (priority {s}), windows <= {d} rows", .{ if (s.prio == .side) "highest" else "default", s.rows });
+         if (dfr) log.info("mhc defer: R1's coefficient launches on their own stream, issued {s}, joined by the next mHC call", .{if (!f.opts.mhc_defer_hold) "after their site" else if (f.opts.mhc_defer_hold_rows > 0) "at the next exchange in windows of at most TF_DSV41_MHC_DEFER_AT_ROWS rows" else "at the next exchange (TF_DSV41_MHC_DEFER_AT)"});
+-        if (dfr and f.opts.mhc_proj_defer > 0) log.info("mhc proj defer: 0059 ALL4 boundary + fused deferred proj_coef mode={d} spin={d}", .{ f.opts.mhc_proj_defer, f.opts.mhc_proj_spin });
++        if (dfr and f.opts.mhc_proj_defer > 0) log.info("mhc proj defer: 0059 ALL4 boundary + fused deferred proj_coef mode={d} min_rows={d} spin={d}", .{ f.opts.mhc_proj_defer, f.opts.mhc_proj_min_rows, f.opts.mhc_proj_spin });
+         if (dfr and f.opts.mhc_proj_defer == 0 and (try coefLate())) log.info("coef late: each deferred coefficient launch issued just before its sublayer's exchange", .{});
+     }
+     return b;
+diff --git a/zig/src/families/deepseek_v41/branches_test.zig b/zig/src/families/deepseek_v41/branches_test.zig
+index 1b57f486..076a2313 100644
+--- a/zig/src/families/deepseek_v41/branches_test.zig
++++ b/zig/src/families/deepseek_v41/branches_test.zig
+@@ -84,8 +84,8 @@ test "TF_DSV41_MHC_PROJ_DEFER modes 1..5: zero shared deferred roles on backbone
+     const cfg: Config = .{};
+     var backbone: [40]u32 = undefined;
+     for (&backbone, 0..) |*l, i| l.* = @intCast(i);
+-    for ([_]u8{ 1, 2, 3, 4, 5 }) |mode| {
+-        const ob: block.Options = .{ .limit = 8192, .r1 = true, .expert_topp = 0.85, .branches = true, .mhc_defer = true, .mhc_proj_defer = mode, .branch_rows = 24 };
++    for ([_]u8{ 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }) |mode| {
++        const ob: block.Options = .{ .limit = 8192, .r1 = true, .expert_topp = 0.85, .branches = true, .mhc_defer = true, .coef_late = true, .mhc_proj_defer = mode, .branch_rows = 24 };
+         for ([_]i64{ 1, 8, 12, 16 }) |n| {
+             const on = try block.emit(a, &cfg, &w, ob, &backbone, n, 4000, true);
+             var proj_n: usize = 0;
+@@ -100,7 +100,23 @@ test "TF_DSV41_MHC_PROJ_DEFER modes 1..5: zero shared deferred roles on backbone
+             try testing.expectEqual(@as(usize, 0), shared_d.len);
+         }
+         const ds_compact = try @import("dspark_emit.zig").emitPassSlotsCompact(a, &cfg, &w, ob, 3, 2, 4, 4);
++        var ds_proj_n: usize = 0;
++        for (ds_compact) |y| {
++            if (y.defer_side and std.mem.eql(u8, y.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) ds_proj_n += 1;
++        }
++        if (mode >= 10) try testing.expectEqual(@as(usize, 0), ds_proj_n) else try testing.expect(ds_proj_n > 0);
+         const shared_ds = try br.sharedDeferred(a, ds_compact);
+         try testing.expectEqual(@as(usize, 0), shared_ds.len);
+     }
++    // Verify mhc_proj_min_rows leaves small windows on legacy coef_late with zero shared deferred roles.
++    {
++        const ob_min: block.Options = .{ .limit = 8192, .r1 = true, .expert_topp = 0.85, .branches = true, .mhc_defer = true, .coef_late = true, .mhc_proj_defer = 14, .mhc_proj_min_rows = 4, .branch_rows = 24 };
++        const small = try block.emit(a, &cfg, &w, ob_min, &backbone, 2, 4000, true);
++        var proj_small: usize = 0;
++        for (small) |y| if (y.defer_side and std.mem.eql(u8, y.name, "tf_dsv41_mhc_cuda_v1.proj_coef")) {
++            proj_small += 1;
++        };
++        try testing.expectEqual(@as(usize, 0), proj_small);
++        try testing.expectEqual(@as(usize, 0), (try br.sharedDeferred(a, small)).len);
++    }
+ }
+diff --git a/zig/src/families/deepseek_v41/draft/dspark.zig b/zig/src/families/deepseek_v41/draft/dspark.zig
+index 7559106f..667204bd 100644
+--- a/zig/src/families/deepseek_v41/draft/dspark.zig
++++ b/zig/src/families/deepseek_v41/draft/dspark.zig
+@@ -148,6 +148,8 @@ const V = @Vector(vlanes, f32);
+ pub const ProposalCal = struct {
+     alpha: f32 = 1.0,
+     beta: f32 = 1.0,
++    alpha_tail: f32 = 1.0,
++    beta_tail: f32 = 1.0,
+     top_p: f64 = 0.0, // 0 = unchanged target top_p
+ };
+ 
+@@ -158,8 +160,10 @@ pub fn proposalCalibration() ProposalCal {
+     const env = @import("sys").environment;
+     const a: f64 = env.read(f64, "TF_DSV41_DRAFT_ALPHA", 1.0) catch 1.0;
+     const b: f64 = env.read(f64, "TF_DSV41_DRAFT_BETA", 1.0) catch 1.0;
++    const at: f64 = env.read(f64, "TF_DSV41_DRAFT_ALPHA_TAIL", a) catch a;
++    const bt: f64 = env.read(f64, "TF_DSV41_DRAFT_BETA_TAIL", b) catch b;
+     const tp: f64 = env.read(f64, "TF_DSV41_DRAFT_TOPP", 0.0) catch 0.0;
+-    const c: ProposalCal = .{ .alpha = @floatCast(a), .beta = @floatCast(b), .top_p = tp };
++    const c: ProposalCal = .{ .alpha = @floatCast(a), .beta = @floatCast(b), .alpha_tail = @floatCast(at), .beta_tail = @floatCast(bt), .top_p = tp };
+     prop_cal_cached = c;
+     return c;
+ }
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index e66bdd3c..587aa84b 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -379,7 +379,9 @@ pub const Dev = struct {
+         // Best GB10 SM-saturation chunk size from standalone microbenchmark: 1024 at S=2, 2048 at S=1/3/4.
+         const chunk_sz: usize = if (S == 2) 1024 else 2048;
+         for (0..emit_j) |step_i| {
+-            try ops.dsMarkovScoresFull(lg_ptr, V, V, x.vocab_lo, S, width, logit_width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, mw2, @intCast(cfg_mk_rank), prop.alpha, prop.beta, anc.ptr);
++            const a_step = if (step_i == 0) prop.alpha else prop.alpha_tail;
++            const b_step = if (step_i == 0) prop.beta else prop.beta_tail;
++            try ops.dsMarkovScoresFull(lg_ptr, V, V, x.vocab_lo, S, width, logit_width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, mw2, @intCast(cfg_mk_rank), a_step, b_step, anc.ptr);
+             if (use_nuc) {
+                 try fns.dsNuc64Local(r.stream, anc.ptr, V, 2048, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_nuc_part.?.ptr, x.full_nuc_local.?.ptr);
+                 // Each DsNucRecord = 560 B = 70 f64 words (560-2240 B/rank total <= 4096 B fast RoCE mailbox).
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index ab601341..8492cd9f 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -221,6 +221,7 @@ pub const Served = struct {
+             "TF_DSV41_MHC_PFDEC",
+             "TF_DSV41_COEF_LATE",
+             "TF_DSV41_MHC_PROJ_DEFER",
++            "TF_DSV41_MHC_PROJ_MIN_ROWS",
+             "TF_DSV41_MHC_PROJ_SPIN",
+             "TF_DSV41_KV_SKIP_CLEAN_SYNC",
+             "TF_DSV41_ATTN_SPLIT_ROWS",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 7c0ede5b..aa2f29d8 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -38,6 +38,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ENGRAM_WKV_SHARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (shard engram.wkv output rows across TP ranks; default 1)" },
+     .{ .name = "TF_DSV41_DRAFT_ALPHA", .scope = .dsv41, .kind = .positive_real, .forms = "a positive finite proposal base-logit scale (default 1.0)" },
+     .{ .name = "TF_DSV41_DRAFT_BETA", .scope = .dsv41, .kind = .real, .forms = "a finite proposal Markov-bias scale >= 0 (default 1.0)" },
++    .{ .name = "TF_DSV41_DRAFT_ALPHA_TAIL", .scope = .dsv41, .kind = .positive_real, .forms = "a positive finite tail (step>=1) proposal base-logit scale (default TF_DSV41_DRAFT_ALPHA)" },
++    .{ .name = "TF_DSV41_DRAFT_BETA_TAIL", .scope = .dsv41, .kind = .real, .forms = "a finite tail (step>=1) proposal Markov-bias scale >= 0 (default TF_DSV41_DRAFT_BETA)" },
+     .{ .name = "TF_DSV41_DRAFT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "0 (use target top_p) or draft proposal nucleus in (0, 1]" },
+     .{ .name = "TF_DSV41_DSPARK_WIDTH", .scope = .dsv41, .kind = .u32, .min = 0, .max = 15, .forms = "0 (checkpoint default) or DSpark block width 1..dspark_block" },
+     .{ .name = "TF_DSV41_DSPARK_NARROW", .scope = .dsv41, .kind = .u32, .min = 0, .max = 15, .forms = "0 (off) or adaptive narrow DSpark width 1..dspark_block-1" },
+@@ -148,7 +150,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DS_NUC_GAMMA", .scope = .dsv41, .kind = .real, .forms = "a finite number >= 0 (0066 soft nucleus survival penalty gamma for uncertified K=64 draft fallback; default 0)" },
+     .{ .name = "TF_DSV41_DS_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables bit-exact post-final-attention W=3->J=2 row compaction at S>=3; default 1)" },
+     .{ .name = "TF_DSV41_BUCKET_VERIFY", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 measures padded verify buckets V[*,9]/V[*,11] directly and uses bucket-aware interpolation; default 1)" },
+-    .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .max = 5, .forms = "0..5 (0059 ALL4 mHC boundary + fused deferred proj_coef placement mode; default 0)" },
++    .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }, .forms = "0 (off), 1..5 (all), or 11..15 (backbone-only) for 0059 ALL4 boundary + fused deferred proj_coef" },
++    .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0..64 (0059 minimum window rows n to activate deferred proj_coef; default 0)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "0..100000 (0059 bounded spin cycles for proj_coef_kernel tail; default 2048)" },
+     .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },
+-- 
+2.43.0
+

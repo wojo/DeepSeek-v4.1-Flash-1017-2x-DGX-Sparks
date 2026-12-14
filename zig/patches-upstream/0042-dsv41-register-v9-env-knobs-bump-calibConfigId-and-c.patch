@@ -1,0 +1,115 @@
+From a4b37e40f68fc788cde3d76cffa65134ae68c24d Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:56:24 +0200
+Subject: [PATCH 42/43] dsv41: register v9 env knobs, bump calibConfigId, and
+ clear EMC proposals on fallback
+
+---
+ zig/src/families/deepseek_v41/draft/spec.zig  | 19 +++++++++++--------
+ .../families/deepseek_v41/dspark_slots.zig    |  2 ++
+ .../deepseek_v41/dspark_slots_device.zig      |  1 +
+ .../families/deepseek_v41/serve_engine.zig    |  8 +++++++-
+ zig/src/platform/environment_dsv41_rules.zig  |  6 ++++++
+ 5 files changed, 27 insertions(+), 9 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/draft/spec.zig b/zig/src/families/deepseek_v41/draft/spec.zig
+index c2e9887a..f2a21095 100644
+--- a/zig/src/families/deepseek_v41/draft/spec.zig
++++ b/zig/src/families/deepseek_v41/draft/spec.zig
+@@ -220,14 +220,17 @@ pub const Spec = struct {
+     fn proposals(s: *Spec, out: []iface.Proposal, trees: bool) void {
+         const b = s.block;
+         const c = s.cands;
+-        for (out, 0..) |*p, i| p.* = .{
+-            .drafts = s.drafts[i * b ..][0..b],
+-            .conf = s.conf[i * b ..][0..b],
+-            .margin = s.margin[i * b ..][0..b],
+-            .emc = s.emc[i * b ..][0..b],
+-            .cand = if (trees) s.cand[i * b * c ..][0 .. b * c] else null,
+-            .base = if (trees) s.base[i * b * c ..][0 .. b * c] else null,
+-        };
++        for (out, 0..) |*p, i| {
++            @memset(s.emc[i * b ..][0..b], .{});
++            p.* = .{
++                .drafts = s.drafts[i * b ..][0..b],
++                .conf = s.conf[i * b ..][0..b],
++                .margin = s.margin[i * b ..][0..b],
++                .emc = s.emc[i * b ..][0..b],
++                .cand = if (trees) s.cand[i * b * c ..][0 .. b * c] else null,
++                .base = if (trees) s.base[i * b * c ..][0 .. b * c] else null,
++            };
++        }
+     }
+ 
+     /// The pass over the launched asks: begun on device if possible (`settle` collects), else now; `trees`: gather too.
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index ebe628ac..abef6f80 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -480,6 +480,8 @@ pub const SlotPass = struct {
+                 const cd = x.cand[j * n * c ..][0 .. n * c];
+                 const cv = x.cval[j * n * c ..][0 .. n * c];
+                 try dspark.chain(scratch.allocator(), x.one.markov, cd, cv, c, a.anchor, a.params, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, o.drafts, o.conf);
++                if (o.margin) |mg| @memset(mg, -1.0);
++                if (o.emc) |em| @memset(em, .{});
+                 if (o.cand) |t| {
+                     if (t.len != cd.len) return error.CandidateWidth;
+                     @memcpy(t, cd);
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index c356efcc..e823d12e 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -360,6 +360,7 @@ pub fn devFinishRound(x: *SlotPass, asks: []const iface.Ask, out: []iface.Propos
+             @memset(o.conf[n..B], 0.0);
+         }
+         if (o.margin) |mg| @memset(mg, -1.0);
++        if (o.emc) |em| @memset(em, .{});
+         if (o.cand) |t| {
+             if (t.len != B * c) return error.CandidateWidth;
+             @memcpy(t[0 .. n * c], cd);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index b557ac9c..5334fcb3 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -199,7 +199,7 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v8-p0038\x00");
++        h.update("dsv41-calib-v9-p0042\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+@@ -252,6 +252,12 @@ pub const Served = struct {
+             "TF_DSV41_L2PF_F2",
+             "TF_DSV41_DSPARK_WIDTH",
+             "TF_DSV41_DSPARK_NARROW",
++            "TF_DSV41_ATTN_PO_DISCARD",
++            "TF_DSV41_ATTN_SWA_DIRECT",
++            "TF_DSV41_ATTN_FUSE_WOA",
++            "TF_DSV41_L2PF_X_REORDER",
++            "TF_DSV41_EMC",
++            "TF_DSV41_MARKOV_RESCUE",
+         };
+         const env = @import("sys").environment;
+         for (keys) |k| {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 9eea57bc..614c5a56 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -14,6 +14,12 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_SWA_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_P2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ATTN_PO_DISCARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ATTN_SWA_DIRECT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ATTN_FUSE_WOA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_L2PF_X_REORDER", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_EMC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_MARKOV_RESCUE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DENSE_GB10", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DENSE_GB10_MTP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DENSE_PDL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.43.0
+

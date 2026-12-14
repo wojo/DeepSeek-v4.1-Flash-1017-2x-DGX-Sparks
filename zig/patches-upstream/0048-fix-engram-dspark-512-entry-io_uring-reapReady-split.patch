@@ -1,0 +1,345 @@
+From b89e55a184eb636bcff8df6021865746b74f8555 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 00:46:18 +0200
+Subject: [PATCH 48/50] fix(engram,dspark): 512-entry io_uring, reapReady,
+ split early/tail warm, trim FULL3 warm padding & replay telemetry
+
+---
+ zig/src/families/deepseek_v41/draft/lanes.zig | 10 ++--
+ zig/src/families/deepseek_v41/dspark_dev.zig  | 15 +++++-
+ .../families/deepseek_v41/dspark_slots.zig    |  1 +
+ .../deepseek_v41/dspark_slots_device.zig      | 15 +++---
+ zig/src/families/deepseek_v41/engram_gate.zig | 54 +++++++++++++++++--
+ zig/src/families/deepseek_v41/engram_io.zig   | 54 ++++++++++++++-----
+ .../deepseek_v41/engram_rows_linux.zig        |  7 ++-
+ 7 files changed, 127 insertions(+), 29 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 8b75f70b..72b814d3 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -553,13 +553,15 @@ pub const Lanes = struct {
+         }
+         const took = if (x.spec) |*sp| sp.take(asks[0..n], props) else false;
+         if (!took) try x.pass.propose(asks[0..n], props);
+-        // draft-end warm: the pending row and every drafted one, before the depth cuts them
++        // draft-end warm: the pending row and only effective drafted tokens (skipping FULL3 zero-conf padding).
+         if (x.target.vtable.warm != null) {
+             const ws = try a.alloc(iface.Warm, n);
+-            for (ws, props, asks[0..n]) |*w, p, ask| {
+-                const ids = try a.alloc(u32, 1 + b);
++            for (ws, props, depths[0..n], asks[0..n]) |*w, p, d, ask| {
++                var eff_n = @min(d, b);
++                while (eff_n > 1 and p.conf[eff_n - 1] == 0.0) eff_n -= 1;
++                const ids = try a.alloc(u32, 1 + eff_n);
+                 ids[0] = ask.anchor;
+-                @memcpy(ids[1..], p.drafts[0..b]);
++                @memcpy(ids[1..], p.drafts[0..eff_n]);
+                 w.* = .{ .slot = ask.slot, .start = ask.start, .ids = ids };
+             }
+             x.target.warm(ws);
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index c8489d2d..c37db093 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -85,7 +85,7 @@ pub const Dev = struct {
+     regions: usize,
+     checked: u32 = 0,
+     mismatches: u64 = 0,
+-    stats: struct { passes: u64 = 0, graphed: u64 = 0, full_passes: u64 = 0 } = .{},
++    stats: struct { passes: u64 = 0, graphed: u64 = 0, full_passes: u64 = 0, replay_miss: u64 = 0 } = .{},
+     /// TF_DSV41_DRAFT_CHAIN=1: the chain on the device (Chain); null: the host's
+     chain: ?*Chain = null,
+ 
+@@ -213,6 +213,9 @@ pub const Dev = struct {
+             if (x.comm.rank() == 0) std.log.scoped(.dsv41).info("draft full: disabled (local_ok={}, has_kernel={}, tree_off={})", .{ local_ok, has_mk_full_kernel, x.full_tree_off });
+             return;
+         }
++        // Also agree on FULL5 capability (mode >= 2) symmetrically so both ranks share identical max width.
++        const all_wide = try ag.all(ag.ctx, x.mk_full >= 2);
++        x.mk_full = if (all_wide) 2 else 1;
+         x.full_fns = fns_loaded;
+         fns_loaded = null;
+         if (x.anchor_scores == null) x.anchor_scores = try cuda.DeviceBuffer.alloc(x.d, 4 * 65536 * 4);
+@@ -231,7 +234,7 @@ pub const Dev = struct {
+     pub fn deinit(x: *Dev) void {
+         if (x.chain) |ch| ch.deinit();
+         const cs = x.cache.stats;
+-        std.log.scoped(.dsv41).info("draft graphs: {t}, {d} passes ({d} FULL), {d} graphed; {d} captured, {d} replayed, {d} eager; {d} checked, {d} mismatched", .{ x.active, x.stats.passes, x.stats.full_passes, x.stats.graphed, cs.captured, cs.replayed, cs.eager, x.checked, x.mismatches });
++        std.log.scoped(.dsv41).info("draft graphs: {t}, {d} passes ({d} FULL, {d} replay_miss), {d} graphed; {d} captured, {d} replayed, {d} eager; {d} checked, {d} mismatched", .{ x.active, x.stats.passes, x.stats.full_passes, x.stats.replay_miss, x.stats.graphed, cs.captured, cs.replayed, cs.eager, x.checked, x.mismatches });
+         x.cache.deinit();
+         x.send.free();
+         x.gathered.free();
+@@ -487,6 +490,14 @@ pub const Dev = struct {
+             x.stats.graphed += 1;
+             return;
+         }
++        if (x.active == .graphs) {
++            x.stats.replay_miss += 1;
++            if (x.comm.rank() == 0 and x.stats.replay_miss <= 5) {
++                std.log.scoped(.dsv41).info("draft graphs: replay miss #{d} key=0x{x} has={} fp_ok={} failed={}", .{
++                    x.stats.replay_miss, key, x.cache.has(key), x.cache.fingerprint == fp, x.cache.failed,
++                });
++            }
++        }
+         return body.run(body.ctx, x.stream);
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 41064b64..f7053b3f 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -542,6 +542,7 @@ pub const SlotPass = struct {
+                 if (msg.len != 2) return error.BadPlan;
+                 const s: usize = @intCast(msg[1]);
+                 if (s < x.nslots) x.valid[s] = 0;
++                if (s < 16) x.armed[s] = null;
+             },
+             rows.op_ingest => {
+                 if (msg.len != 6 or msg[1] < 0 or msg[1] >= x.nslots) return error.BadPlan;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index a1fefe97..b91a7fcb 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -143,12 +143,15 @@ pub fn tryLaunch(x: *SlotPass) !void {
+     }
+     const alg: u8 = if (use_full) 1 else 0;
+     if (x.capture_first and d.active == .graphs) {
+-        // TF_DSV41_DRAFT_CAPTURE: a group whose pass no regular round has issued yet: the regular path this round
+-        for (gs0[0..ng0]) |g| if (!x.wasSeen(passKey(alg, n, g[1] - g[0], g[0] * n))) {
+-            x.armed = @splat(null);
+-            x.declined += 1;
+-            return;
+-        };
++        // TF_DSV41_DRAFT_CAPTURE: a group whose pass is not currently cached in graphs mode runs regular path once.
++        for (gs0[0..ng0]) |g| {
++            const k_key = passKey(alg, n, g[1] - g[0], g[0] * n);
++            if (!x.wasSeen(k_key) or !d.cache.has(k_key)) {
++                x.armed = @splat(null);
++                x.declined += 1;
++                return;
++            }
++        }
+     }
+     x.armed = @splat(null);
+     // the accept's inputs: the armed slots' window ids at their rows, their (first row, rows, start)
+diff --git a/zig/src/families/deepseek_v41/engram_gate.zig b/zig/src/families/deepseek_v41/engram_gate.zig
+index bb1633e7..04723fde 100644
+--- a/zig/src/families/deepseek_v41/engram_gate.zig
++++ b/zig/src/families/deepseek_v41/engram_gate.zig
+@@ -392,16 +392,58 @@ pub const Gate = struct {
+             row_off += it.ids.len;
+         }
+         if (j.seq == 0) {
+-            // Async io_uring issue() is non-blocking (~15 us): submit ONE coalesced batch per layer
+-            // across all streams so both L1 and L14 NVMe reads are in flight in parallel.
++            // Split warm into early (anchor + first 2 drafts, verified >90% of rounds) and tail (remaining drafts)
++            // so demand never head-of-line blocks on an entire coalesced batch containing discarded tail extents.
++            // Issue early L1 + L14 first, then tail L1 + L14 as separate async batches.
++            var early_buf = try g.a.alloc(i64, total_idx);
++            defer g.a.free(early_buf);
++            var tail_buf = try g.a.alloc(i64, total_idx);
++            defer g.a.free(tail_buf);
++            const early_cap: usize = 3; // anchor + first 2 drafts
+             for (g.layers) |L| {
+                 const li = std.mem.indexOfScalar(u32, g.host.layer_ids, L) orelse continue;
+-                g.src.vtable.issue(g.src.ptr, li, all_layer_idx[li * total_idx ..][0..total_idx]) catch |e| if (!quiet) log.warn("engram: warm layer {d} failed ({t})", .{ L, e });
++                const layer_all = all_layer_idx[li * total_idx ..][0..total_idx];
++                var en: usize = 0;
++                var ro: usize = 0;
++                at = .{ 0, 0 };
++                for (0..j.items()) |i| {
++                    const it = j.item(i, &at);
++                    if (it.ids.len == 0) continue;
++                    const take = @min(it.ids.len, early_cap) * n_heads;
++                    @memcpy(early_buf[en .. en + take], layer_all[ro * n_heads .. ro * n_heads + take]);
++                    en += take;
++                    ro += it.ids.len;
++                }
++                if (en > 0) {
++                    g.src.vtable.issue(g.src.ptr, li, early_buf[0..en]) catch |e| if (!quiet) log.warn("engram: warm early layer {d} failed ({t})", .{ L, e });
++                }
++            }
++            for (g.layers) |L| {
++                const li = std.mem.indexOfScalar(u32, g.host.layer_ids, L) orelse continue;
++                const layer_all = all_layer_idx[li * total_idx ..][0..total_idx];
++                var tn: usize = 0;
++                var ro: usize = 0;
++                at = .{ 0, 0 };
++                for (0..j.items()) |i| {
++                    const it = j.item(i, &at);
++                    if (it.ids.len == 0) continue;
++                    if (it.ids.len > early_cap) {
++                        const skip = early_cap * n_heads;
++                        const take = (it.ids.len - early_cap) * n_heads;
++                        @memcpy(tail_buf[tn .. tn + take], layer_all[ro * n_heads + skip .. ro * n_heads + skip + take]);
++                        tn += take;
++                    }
++                    ro += it.ids.len;
++                }
++                if (tn > 0) {
++                    g.src.vtable.issue(g.src.ptr, li, tail_buf[0..tn]) catch |e| if (!quiet) log.warn("engram: warm tail layer {d} failed ({t})", .{ L, e });
++                }
+             }
+             return;
+         }
+         // Demand round: ONE combined urgent rows() call per Engram layer in forward order, then publish immediately.
+         for (g.layers, 0..) |L, k| {
++            const t0_ns = @import("phases.zig").nowNs();
+             const out = g.stagingOf(j.seq, k);
+             if (std.mem.indexOfScalar(u32, g.host.layer_ids, L)) |li| {
+                 try g.src.vtable.rows(g.src.ptr, li, all_layer_idx[li * total_idx ..][0..total_idx], g.dim, out[0 .. @as(usize, j.n) * g.cols]);
+@@ -416,6 +458,12 @@ pub const Gate = struct {
+             }
+             for (j.n..j.fill) |t| @memcpy(out[t * g.cols ..][0..g.cols], out[(j.n - 1) * g.cols ..][0..g.cols]);
+             g.publish(j, k);
++            const dt_ns = @import("phases.zig").nowNs() - t0_ns;
++            if (!quiet and dt_ns > 5 * std.time.ns_per_ms) {
++                log.info("engram gate slow: r{d} seq={d} L{d} {d:.2} ms (rows={d}, streams={d})", .{
++                    g.rank, j.seq, L, @as(f64, @floatFromInt(dt_ns)) / 1e6, j.n, j.items(),
++                });
++            }
+         }
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index 502cc742..a8a28a44 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -103,6 +103,11 @@ pub const Table = struct {
+         t.rehashes += 1;
+         t.rehash_ns += dt;
+         if (dt > t.rehash_max_ns) t.rehash_max_ns = dt;
++        if (dt > 2 * std.time.ns_per_ms) {
++            std.log.scoped(.dsv41).info("engram: slow layer {d} map rehash {d:.2} ms (rehashes={d}, used={d})", .{
++                t.h.layer, @as(f64, @floatFromInt(dt)) / 1e6, t.rehashes, t.used,
++            });
++        }
+         t.dead = 0;
+     }
+ };
+@@ -383,21 +388,30 @@ pub fn start(r: anytype, ti: u32, rows_in: []const u64, urgent: bool) !u32 {
+     return bi;
+ }
+ 
++fn flushSq(r: *Rows, g: *linux.IoUring) !void {
++    while (g.sq_ready() > 0) {
++        const sub = try g.submit();
++        if (sub == 0) {
++            try r.reap(1);
++        }
++    }
++}
++
+ fn submitBatch(r: *Rows, bi: u32) !void {
+     const bp = &r.batches.items[bi];
+     const t = &r.tables[bp.table];
+     if (r.ring) |*g| {
+         for (bp.ext, 0..) |e, k| {
+             const sqe = g.read(@as(u64, bi) << 32 | k, t.fd, .{ .buffer = bp.buf[e.at..][0..@intCast(e.len)] }, e.off) catch blk: {
+-                // a full submission queue: submit what is queued, take finished reads, then the slot is free
+-                _ = try g.submit();
+-                try r.reap(0);
++                // a full submission queue: flush what is queued and reap ready completions, then retry
++                try flushSq(r, g);
++                try reapReady(r);
+                 break :blk try g.read(@as(u64, bi) << 32 | k, t.fd, .{ .buffer = bp.buf[e.at..][0..@intCast(e.len)] }, e.off);
+             };
+             _ = sqe;
+             bp.left += 1;
+         }
+-        _ = try g.submit();
++        try flushSq(r, g);
+     } else if (r.aio != null) {
+         try r.aioSubmit(bi, t);
+     } else {
+@@ -506,6 +520,28 @@ pub fn aioReap(r: *Rows, at_least: u32) !void {
+     }
+ }
+ 
++fn applyCqe(r: *Rows, c: linux.io_uring_cqe) void {
++    const b = &r.batches.items[@intCast(c.user_data >> 32)];
++    const e = b.ext[@intCast(c.user_data & 0xFFFF_FFFF)];
++    const t = &r.tables[b.table];
++    const want = @min(e.len, t.size - e.off);
++    if (c.res < 0 or @as(u64, @intCast(c.res)) < want) b.failed = true;
++    if (!t.direct) _ = linux.fadvise(t.fd, @intCast(e.off), @intCast(e.len), linux.POSIX_FADV.DONTNEED);
++    b.left -= 1;
++}
++
++/// Non-blocking drain of all ready io_uring completions so completed warm batches settle promptly.
++pub fn reapReady(r: *Rows) !void {
++    const g = &(r.ring orelse return);
++    var cqes: [64]linux.io_uring_cqe = undefined;
++    while (true) {
++        const n = try g.copy_cqes(&cqes, 0);
++        if (n == 0) return;
++        for (cqes[0..n]) |c| applyCqe(r, c);
++        if (n < cqes.len) return;
++    }
++}
++
+ /// Takes finished reads off the ring (waiting for at least `at_least`).
+ pub fn reap(r: *Rows, at_least: u32) !void {
+     r.noteReap(at_least);
+@@ -515,15 +551,7 @@ pub fn reap(r: *Rows, at_least: u32) !void {
+     var need = at_least;
+     while (true) {
+         const n = try g.copy_cqes(&cqes, need);
+-        for (cqes[0..n]) |c| {
+-            const b = &r.batches.items[@intCast(c.user_data >> 32)];
+-            const e = b.ext[@intCast(c.user_data & 0xFFFF_FFFF)];
+-            const t = &r.tables[b.table];
+-            const want = @min(e.len, t.size - e.off);
+-            if (c.res < 0 or @as(u64, @intCast(c.res)) < want) b.failed = true;
+-            if (!t.direct) _ = linux.fadvise(t.fd, @intCast(e.off), @intCast(e.len), linux.POSIX_FADV.DONTNEED);
+-            b.left -= 1;
+-        }
++        for (cqes[0..n]) |c| applyCqe(r, c);
+         need -|= n;
+         if (need == 0) return;
+     }
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index dc0d9f44..ef0be240 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -73,7 +73,7 @@ pub const Rows = struct {
+         r.reap_batch = try reapBatchEnv();
+         // TF_DSV41_ENGRAM_URING=0: the reader threads even where io_uring works (a container that allows it, A/B)
+         const uring_off = !try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_URING", true);
+-        r.ring = (if (uring_off) error.PermissionDenied else linux.IoUring.init(256, 0)) catch |e| blk: {
++        r.ring = (if (uring_off) error.PermissionDenied else (linux.IoUring.init(512, 0) catch linux.IoUring.init(256, 0))) catch |e| blk: {
+             if ((try aioEnv())) {
+                 if (Aio.init()) |a| {
+                     r.aio = a;
+@@ -167,7 +167,9 @@ pub const Rows = struct {
+     pub fn issue(r: *Rows, li: usize, idx: []const i64) !void {
+         const t = &r.tables[li];
+         try r.unique(t, idx);
++        try r.reapReady();
+         try engram_io.recover(r);
++        r.settle(null);
+         var m: usize = 0;
+         for (r.uniq.items) |x| if (!t.map.contains(x)) {
+             r.uniq.items[m] = x;
+@@ -183,6 +185,7 @@ pub const Rows = struct {
+     pub const readExtent = engram_io.readExtent;
+     pub const aioSubmit = engram_io.aioSubmit;
+     pub const aioReap = engram_io.aioReap;
++    pub const reapReady = engram_io.reapReady;
+     pub const reap = engram_io.reap;
+     const wait = engram_io.wait;
+     pub const drain = engram_io.drain;
+@@ -227,7 +230,9 @@ pub const Rows = struct {
+         if (dim > values or dim % 32 != 0 or out.len != idx.len * dim) return error.BadEngramRows;
+         const t = &r.tables[li];
+         try r.unique(t, idx);
++        if (@hasDecl(@TypeOf(r.*), "reapReady")) try r.reapReady();
+         try engram_io.recover(r);
++        if (@hasDecl(@TypeOf(r.*), "reapReady")) r.settle(null);
+         const u = r.uniq.items;
+         try r.recs.resize(r.gpa, u.len);
+         r.want.clearRetainingCapacity();
+-- 
+2.43.0
+

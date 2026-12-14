@@ -1,0 +1,212 @@
+From 2e3c271eba925eeec2031a6a1dbdb387eddf6756 Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Sun, 13 Dec 2026 13:53:20 +0200
+Subject: [PATCH 30/34] dense3/lin2: GB10 WK=8 K2=8 (DSpark), post-store L2 Z
+ discard, coherent xh, opt-in PDL
+
+---
+ zig/kernels/cuda/exl3_block/dense3.cu         | 19 +++++++++---
+ zig/kernels/cuda/exl3_block/lin2.cu           | 18 ++++++++---
+ zig/kernels/cuda/exl3_block/x3seg.cu          |  8 ++---
+ zig/src/families/deepseek_v41/block.zig       | 31 +++++++++++++++----
+ .../families/deepseek_v41/serve_engine.zig    |  2 ++
+ zig/src/platform/environment_dsv41_rules.zig  |  2 ++
+ 6 files changed, 62 insertions(+), 18 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
+index 7afcbf4e..26bd66b1 100644
+--- a/zig/kernels/cuda/exl3_block/dense3.cu
++++ b/zig/kernels/cuda/exl3_block/dense3.cu
+@@ -75,10 +75,11 @@ __device__ __forceinline__ void load_group(const uint32_t* lane_base, uint32_t (
+ }
+ 
+ __device__ __forceinline__ void load_a(const half* x0, const half* x1, int kt, int t, uint32_t (&a)[4]) {
+-    a[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
+-    a[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
+-    a[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
+-    a[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
++    // Coherent loads required under PDL: xh was written by the primary seg_rot_in_kernel before griddepcontrol.wait.
++    a[0] = *reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t);
++    a[1] = *reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t);
++    a[2] = *reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8);
++    a[3] = *reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8);
+ }
+ 
+ // x3seg's seg_linear_kernel with the lanes layout's loads, the rest verbatim; needs per_warp % group_steps(K2) == 0
+@@ -212,6 +213,16 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+                     float v[4] = {sm.x, sm.y, sm.z, sm.w};
+                     dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+                     dsv41_x3seg::store4(y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, v);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++                    __syncwarp();
++                    if ((reinterpret_cast<uintptr_t>(Z) & 127u) == 0u) {
++                        for (int ci = lane; ci < 4 * SK; ci += 32) {
++                            const int qq = ci >> 2, cl = ci & 3;
++                            const float* zp = Z + ((size_t)qq * M + (m0 + r)) * N + col0 + cl * 32;
++                            asm volatile("discard.global.L2 [%0], 128;" :: "l"(zp) : "memory");
++                        }
++                    }
++#endif
+                 }
+                 if (threadIdx.x == 0) counters[pass * NB + nb] = 0;
+             }
+diff --git a/zig/kernels/cuda/exl3_block/lin2.cu b/zig/kernels/cuda/exl3_block/lin2.cu
+index 34d3c4f9..b37343dc 100644
+--- a/zig/kernels/cuda/exl3_block/lin2.cu
++++ b/zig/kernels/cuda/exl3_block/lin2.cu
+@@ -161,6 +161,16 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes2_kernel(const dsv41_x3seg
+                     float v[4] = {sm.x, sm.y, sm.z, sm.w};
+                     dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+                     dsv41_x3seg::store4(y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, v);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++                    __syncwarp();
++                    if ((reinterpret_cast<uintptr_t>(Z) & 127u) == 0u) {
++                        for (int ci = lane; ci < 4 * SK; ci += 32) {
++                            const int qq = ci >> 2, cl = ci & 3;
++                            const float* zp = Z + ((size_t)qq * M + (m0 + r)) * N + col0 + cl * 32;
++                            asm volatile("discard.global.L2 [%0], 128;" :: "l"(zp) : "memory");
++                        }
++                    }
++#endif
+                 }
+                 if (threadIdx.x == 0) counters[pass * NB + nb] = 0;
+             }
+@@ -227,10 +237,10 @@ __global__ void __launch_bounds__(WK * 32) linear2_kernel(
+         uint32_t a[2][4];
+ #pragma unroll
+         for (int u = 0; u < 2; ++u) {
+-            a[u][0] = __ldg(reinterpret_cast<const uint32_t*>(x0[u] + kt * 16 + 2 * t));
+-            a[u][1] = __ldg(reinterpret_cast<const uint32_t*>(x1[u] + kt * 16 + 2 * t));
+-            a[u][2] = __ldg(reinterpret_cast<const uint32_t*>(x0[u] + kt * 16 + 2 * t + 8));
+-            a[u][3] = __ldg(reinterpret_cast<const uint32_t*>(x1[u] + kt * 16 + 2 * t + 8));
++            a[u][0] = *reinterpret_cast<const uint32_t*>(x0[u] + kt * 16 + 2 * t);
++            a[u][1] = *reinterpret_cast<const uint32_t*>(x1[u] + kt * 16 + 2 * t);
++            a[u][2] = *reinterpret_cast<const uint32_t*>(x0[u] + kt * 16 + 2 * t + 8);
++            a[u][3] = *reinterpret_cast<const uint32_t*>(x1[u] + kt * 16 + 2 * t + 8);
+         }
+         if constexpr (P) {
+             if (i + 1 < per_warp) load_step<K2>(tile + (size_t)(i + 1) * stride_k, lane, nxt);
+diff --git a/zig/kernels/cuda/exl3_block/x3seg.cu b/zig/kernels/cuda/exl3_block/x3seg.cu
+index b9832c6e..88503595 100644
+--- a/zig/kernels/cuda/exl3_block/x3seg.cu
++++ b/zig/kernels/cuda/exl3_block/x3seg.cu
+@@ -270,10 +270,10 @@ __global__ void __launch_bounds__(WK * 32, MINB) seg_linear_kernel(const LinTabl
+         for (int i = 0; i < steps; ++i) {
+             const int kt = kt0 + i;
+             uint32_t a[4];
+-            a[0] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t));
+-            a[1] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t));
+-            a[2] = __ldg(reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8));
+-            a[3] = __ldg(reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8));
++            a[0] = *reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t);
++            a[1] = *reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t);
++            a[2] = *reinterpret_cast<const uint32_t*>(x0 + kt * 16 + 2 * t + 8);
++            a[3] = *reinterpret_cast<const uint32_t*>(x1 + kt * 16 + 2 * t + 8);
+             if constexpr (PF) {
+                 if (i + 1 < steps) load_step<K2>(tile + (size_t)(i + 1) * s.stride_k, lane, nxt);
+             }
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 861f796a..333d8787 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -336,6 +336,8 @@ pub const Emitter = struct {
+     }
+ 
+     var dense_gb10_cached: ?bool = null;
++    var dense_gb10_mtp_cached: ?bool = null;
++    var dense_pdl_cached: ?bool = null;
+ 
+     fn denseGb10Enabled() bool {
+         if (dense_gb10_cached) |v| return v;
+@@ -344,6 +346,20 @@ pub const Emitter = struct {
+         return v;
+     }
+ 
++    fn denseGb10MtpEnabled() bool {
++        if (dense_gb10_mtp_cached) |v| return v;
++        const v = @import("sys").environment.read(bool, "TF_DSV41_DENSE_GB10_MTP", true) catch true;
++        dense_gb10_mtp_cached = v;
++        return v;
++    }
++
++    fn densePdlEnabled() bool {
++        if (dense_pdl_cached) |v| return v;
++        const v = @import("sys").environment.read(bool, "TF_DSV41_DENSE_PDL", false) catch false;
++        dense_pdl_cached = v;
++        return v;
++    }
++
+     pub fn fusedNorm(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm) !void {
+         if (e.o.format == .release_fp8) {
+             if (norm != null) return error.ReleaseRefusesR1; // RMS_FOLD is part of r1, which the release path refuses
+@@ -352,15 +368,17 @@ pub const Emitter = struct {
+         const m: usize = @intCast(e.n);
+         const segs = try e.a.alloc(dense.Seg, ps.len);
+         var total_nb: usize = 0;
+-        var all_k10 = denseGb10Enabled() and m <= 64;
++        var all_gb10 = denseGb10Enabled() and m <= 64;
++        const mtp_gb10 = denseGb10MtpEnabled();
+         for (ps) |p| {
+             total_nb += p.n / 128;
+-            if ((try e.w.k2(p.w)) != 10) all_k10 = false;
++            const k2 = try e.w.k2(p.w);
++            if (k2 != 10 and !(mtp_gb10 and k2 == 8)) all_gb10 = false;
+         }
+         for (ps, segs, 0..) |p, *s, i| {
+             const k2 = try e.w.k2(p.w);
+             var pl = dense.plan(p.k, p.n);
+-            if (all_k10 and total_nb >= 10) {
++            if (all_gb10 and total_nb >= 10) {
+                 const kt = p.k / 16;
+                 var sk: usize = 1;
+                 while (total_nb * sk < 28 and sk < 8) sk *= 2;
+@@ -381,11 +399,12 @@ pub const Emitter = struct {
+             o.* = @intCast(lay.xh_off[i]);
+         }
+         const xh = try e.buf("L.{s}.xh", .{tag}, .f16, &.{@intCast(lay.xh_total)});
++        const pdl = densePdlEnabled();
+         if (norm) |nm| {
+             const ws = try e.a.alloc(Arg, ps.len);
+             @memset(ws, nm.w);
+-            try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = false }, .{ .list = ws }, .{ .f = nm.eps } });
+-        } else try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = false } });
++            try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = pdl }, .{ .list = ws }, .{ .f = nm.eps } });
++        } else try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = pdl } });
+         const z: Arg = if (lay.z_total > 0) try e.buf("L.{s}.z", .{tag}, .f32, &.{@intCast(lay.z_total)}) else .none;
+         const counters = try e.buf("L.{s}.cnt", .{tag}, .i32, &.{@intCast(lay.c_total)});
+         for (lay.launches[0..lay.n_launches]) |l| {
+@@ -405,7 +424,7 @@ pub const Emitter = struct {
+             try e.ext("tf_dsv41_dense3_v1.linear", &.{
+                 xh,             .{ .list = T },           .{ .list = svh },                  .{ .list = ys },
+                 z,              counters,                 try e.ints(meta.items),            .{ .i = @intCast(l.programs) },
+-                .{ .i = l.k2 }, .{ .i = @intCast(l.wk) }, .{ .i = if (l.wk == 8) 1 else 3 }, .{ .b = false },
++                .{ .i = l.k2 }, .{ .i = @intCast(l.wk) }, .{ .i = if (l.wk == 8) 1 else 3 }, .{ .b = pdl },
+             });
+         }
+     }
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 601e6790..009f23f5 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -233,6 +233,8 @@ pub const Served = struct {
+             "TF_DSV41_INDEX_BUDGET_MIB",
+             "TF_DSV41_R1",
+             "TF_DSV41_DENSE_GB10",
++            "TF_DSV41_DENSE_GB10_MTP",
++            "TF_DSV41_DENSE_PDL",
+             "TF_DSV41_L2PF",
+             "TF_DSV41_L2PF_MB",
+             "TF_DSV41_L2PF_PACE_GBPS",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index ebdcd5d9..6e320624 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -15,6 +15,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ATTN_SPLIT_SWA_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_P2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DENSE_GB10", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_DENSE_GB10_MTP", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_DENSE_PDL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_L2PF_SITE_MASK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 7, .forms = "bitmask 0..7 (bit0=o, bit1=f, bit2=x)" },
+     .{ .name = "TF_DSV41_L2PF_O_NO_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_L2PF_F2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

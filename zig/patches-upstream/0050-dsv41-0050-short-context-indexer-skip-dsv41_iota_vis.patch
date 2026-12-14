@@ -1,0 +1,436 @@
+From 94c0a30a85b0fb167fb8476f0c9a401a36120af5 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 01:35:21 +0200
+Subject: [PATCH 50/50] dsv41: 0050 short-context indexer skip (dsv41_iota_vis)
+ and 512/1024 context sub-buckets
+
+---
+ zig/kernels/cuda/deepseek_v41/glue.cu         | 19 ++++++++
+ zig/src/families/deepseek_v41/aot_needs.zig   |  1 +
+ zig/src/families/deepseek_v41/block.zig       |  2 +
+ zig/src/families/deepseek_v41/block_attn.zig  | 16 +++++--
+ zig/src/families/deepseek_v41/block_stage.zig |  8 +++-
+ .../families/deepseek_v41/forward_glue.zig    |  5 ++
+ zig/src/families/deepseek_v41/graphs.zig      | 46 +++++++++++++------
+ .../deepseek_v41/kernels_glue_ops.zig         | 15 ++++++
+ zig/src/families/deepseek_v41/kernels_ops.zig |  4 ++
+ zig/src/families/deepseek_v41/rowmode.zig     |  2 +-
+ zig/src/families/deepseek_v41/rows_test.zig   | 40 +++++++++++++++-
+ .../families/deepseek_v41/serve_engine.zig    |  3 +-
+ zig/src/families/deepseek_v41/serve_knobs.zig |  5 ++
+ .../deepseek_v41/serve_knobs_apply.zig        |  3 ++
+ zig/src/platform/environment_deepseek.zig     |  1 +
+ 15 files changed, 147 insertions(+), 23 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 7b311f5d..c730b927 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -847,4 +847,23 @@ __global__ void __launch_bounds__(VS_NT) vs_choose_kernel(const float* __restric
+     out[r] = (long long)(0xFFFFFFFFull - (keys[best] & 0xFFFFFFFFull));
+ }
+ 
++// Short-context exact visible-prefix selection (0050):
++// For end <= ratio * K, every visible compressed key [0, nvis) fits in K without scoring or top-k.
++// grid = (rows, 1, 1), block = (256, 1, 1).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_iota_vis(int* __restrict__ sel, int* __restrict__ cnt,
++               const long long* __restrict__ pos64, int rows, int K, int ratio) {
++    const int r = blockIdx.x;
++    if (r >= rows) return;
++    const int tid = threadIdx.x;
++    const long long q = pos64[r];
++    int nvis = (q >= 0 && ratio > 0) ? (int)((q + 1LL) / (long long)ratio) : 0;
++    if (nvis > K) nvis = K;
++    int* row = sel + (long long)r * K;
++    for (int j = tid; j < K; j += blockDim.x) {
++        row[j] = (j < nvis) ? j : -1;
++    }
++    if (tid == 0) cnt[r] = nvis;
++}
++
+ }  // namespace dsv41_glue
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index 0cd6f80c..1f0e48ab 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -192,6 +192,7 @@ pub const Served = struct {
+         o.pf_overlap_site = o.pf_overlap > 0 and try knobs.pfOverlapSite(&knobs.env); // the site pieces' `_finish_k`
+         o.stream_rb = try knobs.streamRb(&knobs.env); // TF_DSV41_STREAM_RB: the twin's variants
+         o.index_bound = try knobs.indexBound(&knobs.env); // TF_DSV41_INDEX_BOUND: `_scores_b` / `_dtopk_b` variants
++        o.short_idx_skip = try knobs.shortIdxSkip(&knobs.env); // TF_DSV41_SHORT_IDX_SKIP: visible-prefix iota_vis
+         o.mhc_site_rows = try knobs.mhcSiteRows(&knobs.env); // the site pieces' `_finish_k` rows
+         if (o.pf_overlap > 0) o.branches = (try @import("branches.zig").settings()).on;
+         if (try knobs.indexBudget(&knobs.env)) |b| o.index_budget = b;
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index d993e956..a39455f7 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -106,6 +106,8 @@ pub const Options = struct {
+     stream_rb: i64 = 0,
+     /// TF_DSV41_INDEX_BOUND: decode index scores and top-k as row-bounded twins that stop at each row's visible end
+     index_bound: bool = false,
++    /// TF_DSV41_SHORT_IDX_SKIP (0050, default 1): skip decode indexer scoring/top-k when end <= ratio * index_topk
++    short_idx_skip: bool = true,
+     /// decode knob set (same bits): ATTN_SPLIT, ATTN_ROPE, MHC_TAIL, MHC_DEFER, RG_PRUNE, PRUNE_KIT, MOE_BF16, RMS_FOLD
+     r1: bool = false,
+     /// TF_DSV41_ROUTER_GROUP_ROT: wide grouping and expert input rotation in one launch (default off).
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 8b73e11b..616086c6 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -193,11 +193,14 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     const x = try e.buf("w.out", .{}, .bf16, &.{ n, D });
+     const indexer = md == .full or md == .reindex;
+     const own_kv = md == .full;
++    const idx_ratio: i64 = if (md == .reindex) e.cfg.compressRatio(kv_src.?) else ratio;
++    const skip_index = indexer and e.o.short_idx_skip and !e.o.front_stage and
++        idx_ratio > 0 and e.end() <= idx_ratio * @as(i64, e.cfg.index_topk);
+     // the indexer's head weights (a bf16 GEMV over the normed input)
+     const iw = try e.buf("L.ix_w", .{}, .bf16, &.{ n, IH });
+     // index layer: fork, side indexer chain, main q group, join, attn; other layers: side SWA store, main q group
+-    if (indexer) e.fork();
+-    if (indexer) try e.ext("tf_dsv41_plain_bf16.gemm", &.{
++    if (indexer and !skip_index) e.fork();
++    if (indexer and !skip_index) try e.ext("tf_dsv41_plain_bf16.gemm", &.{
+         x,
+         try e.weight("L{d}.attn.ix_wp", .{L}, .bf16, &.{ IH, D }),
+         iw,
+@@ -285,7 +288,14 @@ pub fn attention(e: *Emitter, L: u32) !void {
+             .{ .name = "ROWS", .arg = .{ .b = false } },                                     .{ .name = "PDL", .arg = .{ .b = false } },
+         });
+     }
+-    if (indexer) try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
++    if (indexer) {
++        if (skip_index) {
++            const sel = try e.selection(L);
++            try e.glue("iota_vis", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = idx_ratio } });
++        } else {
++            try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
++        }
++    }
+     const early: ?Received = if (indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows))
+         try e.exchange(kv_src.?, e.cfg.compressRatio(kv_src.?), (try e.selection(L))[0])
+     else
+diff --git a/zig/src/families/deepseek_v41/block_stage.zig b/zig/src/families/deepseek_v41/block_stage.zig
+index c84311c0..fbbe1ce8 100644
+--- a/zig/src/families/deepseek_v41/block_stage.zig
++++ b/zig/src/families/deepseek_v41/block_stage.zig
+@@ -22,7 +22,9 @@ pub fn emitStage(a: std.mem.Allocator, c: *const Config, w: *const block.Widths,
+     var buf: [stage.front_end]u32 = undefined;
+     const layers = buf[0 .. range.end - range.first];
+     for (layers, range.first..) |*l, i| l.* = @intCast(i);
+-    var e = try block.initWindow(a, c, w, o, layers, n, start);
++    var opts = o;
++    opts.short_idx_skip = false;
++    var e = try block.initWindow(a, c, w, opts, layers, n, start);
+     const input: ?StageBoundary = if (rank == .spark_a) null else try boundary(&e);
+     try e.windowWith(layers, false, rank == .spark_a);
+     // Finish the last FFN's post on the sender; the receiver's first attention uses site2 and sent pre coefficients.
+@@ -38,7 +40,9 @@ pub fn emitFront(a: std.mem.Allocator, c: *const Config, w: *const block.Widths,
+     try stage.validate(c);
+     var layers: [stage.front_end]u32 = undefined;
+     for (&layers, 0..) |*l, i| l.* = @intCast(i);
+-    var e = try block.initWindow(a, c, w, o, &layers, n, start);
++    var opts = o;
++    opts.short_idx_skip = false;
++    var e = try block.initWindow(a, c, w, opts, &layers, n, start);
+     try e.windowWith(&layers, false, true);
+     // Finish layer 31's FFN post on the front stage so layer 32 starts at site2 with residual and premix.
+     try moe.postOnly(&e, null);
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index a522a285..7e3c9351 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -32,6 +32,11 @@ pub fn selectionGlue(k: anytype, r: *run.Runner, c: *const calls.Call, step: []c
+         try k.visibleCounts(try r.tensorAddr(sel), @intCast(sel.shape[1]), try r.tensorAddr(x[2].arg.t), @intCast(x[3].arg.i), @intCast(sel.shape[0]), try r.tensorAddr(x[1].arg.t));
+         return true;
+     }
++    if (std.mem.eql(u8, step, "iota_vis")) {
++        const sel = x[0].arg.t;
++        try k.iotaVis(try r.tensorAddr(sel), try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), @intCast(sel.shape[0]), @intCast(sel.shape[1]), @intCast(x[3].arg.i));
++        return true;
++    }
+     if (std.mem.eql(u8, step, "block_pos")) {
+         const v: i32 = @intCast(x[1].arg.i);
+         try r.d.check(r.d.api.cuMemsetD32Async(try r.tensorAddr(x[0].arg.t), @bitCast(v), 1, r.stream.handle), "cuMemsetD32Async");
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index 5ffbcb00..228ac983 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -70,8 +70,8 @@ pub const Settings = struct {
+     }
+ };
+ 
+-/// The end (exclusive) of bucket `b`: `size` steps, then x `grow` (truncated) rounded up to `size`, at least one step.
+-pub fn endOf(b: u32, size: u64, grow: f64) u64 {
++/// Legacy context bucket end (exclusive): `size` steps, then x `grow` (truncated) rounded up to `size`.
++fn legacyEndOf(b: u32, size: u64, grow: f64) u64 {
+     var e: u64 = size * @min(b + 1, linear);
+     var i: u32 = linear;
+     while (i <= b) : (i += 1) {
+@@ -84,6 +84,17 @@ pub fn endOf(b: u32, size: u64, grow: f64) u64 {
+     return e;
+ }
+ 
++/// The end (exclusive) of bucket `b`: for default size 2048, sub-buckets 512 and 1024 precede 2048+ so
++/// short-context graphs skip all 8 (<=512) or ratio-2 (<=1024) indexers; custom bucket sizes are unchanged.
++pub fn endOf(b: u32, size: u64, grow: f64) u64 {
++    if (size == 2048) {
++        if (b == 0) return 512;
++        if (b == 1) return 1024;
++        return legacyEndOf(b - 2, size, grow);
++    }
++    return legacyEndOf(b, size, grow);
++}
++
+ /// The context bucket of a window whose last position is `last` (the first bucket ending past it).
+ pub fn bucketOf(last: u64, size: u64, grow: f64) u32 {
+     var b: u32 = 0;
+@@ -356,25 +367,30 @@ pub const EngramStage = struct {
+ 
+ // -- host tests ---------------------------------------------------------------------------------------------------
+ 
+-test "graphs: context buckets as Python's (2,048 steps to 32K, then 1.25x rounded up to 2,048)" {
+-    // _ends(2048, 1.25, ...) = 2048, 4096, ..., 32768, 40960, 51200, 65536, 81920, 102400, 129024, ...
+-    const want = [_]u64{ 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624, 28672, 30720, 32768, 40960, 51200, 65536, 81920, 102400, 129024 };
++test "graphs: context buckets (512, 1024, then 2,048 steps to 32K, then 1.25x rounded up to 2,048)" {
++    const want = [_]u64{ 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624, 28672, 30720, 32768, 40960, 51200, 65536, 81920, 102400, 129024 };
+     for (want, 0..) |e, b| try std.testing.expectEqual(e, endOf(@intCast(b), 2048, 1.25));
+     try std.testing.expectEqual(@as(u32, 0), bucketOf(0, 2048, 1.25));
+-    try std.testing.expectEqual(@as(u32, 0), bucketOf(2047, 2048, 1.25));
+-    try std.testing.expectEqual(@as(u32, 1), bucketOf(2048, 2048, 1.25));
+-    try std.testing.expectEqual(@as(u32, 16), bucketOf(32768, 2048, 1.25));
+-    try std.testing.expectEqual(@as(u32, 17), bucketOf(40960, 2048, 1.25));
+-    try std.testing.expectEqual(@as(u64, 2047), bucketEnd(0, 2048, 1 << 20, 1.25));
+-    try std.testing.expectEqual(@as(u64, 3999), bucketEnd(1, 2048, 4000, 1.25)); // capped at limit - 1
+-    // grow 1: equal steps throughout
+-    try std.testing.expectEqual(@as(u64, 2048 * 20), endOf(19, 2048, 1.0));
++    try std.testing.expectEqual(@as(u32, 0), bucketOf(511, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 1), bucketOf(512, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 1), bucketOf(1023, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 2), bucketOf(1024, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 2), bucketOf(2047, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 3), bucketOf(2048, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 18), bucketOf(32768, 2048, 1.25));
++    try std.testing.expectEqual(@as(u32, 19), bucketOf(40960, 2048, 1.25));
++    try std.testing.expectEqual(@as(u64, 511), bucketEnd(0, 2048, 1 << 20, 1.25));
++    try std.testing.expectEqual(@as(u64, 1023), bucketEnd(1, 2048, 1 << 20, 1.25));
++    try std.testing.expectEqual(@as(u64, 2047), bucketEnd(2, 2048, 1 << 20, 1.25));
++    try std.testing.expectEqual(@as(u64, 3999), bucketEnd(3, 2048, 4000, 1.25)); // capped at limit - 1
++    // grow 1: equal steps throughout (past 512/1024 sub-buckets)
++    try std.testing.expectEqual(@as(u64, 2048 * 20), endOf(21, 2048, 1.0));
+ }
+ 
+ test "graphs: emitted start puts the window's end at the bucket's end" {
+     const s: Settings = .{};
+-    // a 5-row window in bucket 0: rows end at 2047, so end = start + n = 2048, NK = 2048 / ratio
+-    try std.testing.expectEqual(@as(i64, 2043), emitStart(5, 0, s, 1 << 20));
++    // a 5-row window in bucket 0: rows end at 511, so end = start + n = 512
++    try std.testing.expectEqual(@as(i64, 507), emitStart(5, 0, s, 1 << 20));
+ }
+ 
+ test "graphs: MemAvailable in GiB" {
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index e4d7afe0..41e225ea 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -454,3 +454,18 @@ pub fn carry(o: Ops, src: u64, ld: usize, accepted: u64, row: usize, cols: usize
+     a.add(out);
+     try o.glueGo(.carry, cols, &a);
+ }
++
++/// Short-context exact visible-prefix selection (0050): sel[r, j] = j < nvis ? j : -1, cnt[r] = nvis.
++pub fn iotaVis(o: Ops, sel: u64, cnt: u64, pos64: u64, rows: usize, K: usize, ratio: u32) !void {
++    const f = o.f.iota_vis orelse return error.Unsupported;
++    if (rows == 0) return;
++    if (ratio < 1 or K < 1) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(sel);
++    a.add(cnt);
++    a.add(pos64);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(K)));
++    a.add(@as(c_int, @intCast(ratio)));
++    try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index e4e0d554..335b8219 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -75,6 +75,8 @@ pub const Functions = struct {
+     ds_stage_rows: ?cuda.Function = null,
+     /// glue.cu's device keyed choice (vsample.choose; the sampled rounds' device start); optional
+     vs_choose: ?cuda.Function = null,
++    /// glue.cu's short-context exact visible-prefix selection (0050: TF_DSV41_SHORT_IDX_SKIP); optional
++    iota_vis: ?cuda.Function = null,
+     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
+ 
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+@@ -158,6 +160,7 @@ pub const Functions = struct {
+         f.ds_stage = m_glue.function(glue.ds_stage_sym) catch null;
+         f.ds_accept_rows = m_glue.function(glue.ds_accept_rows_sym) catch null;
+         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
++        f.iota_vis = m_glue.function("dsv41_iota_vis") catch null;
+         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
+         return f;
+@@ -686,6 +689,7 @@ pub const Ops = struct {
+     pub const pickPack = glue_ops.pickPack;
+     pub const pickMerge = glue_ops.pickMerge;
+     pub const carry = glue_ops.carry;
++    pub const iotaVis = glue_ops.iotaVis;
+ 
+     /// tfl2pf launch_segments: (address, bytes) table prefetched to L2 (bulk: cp.async.bulk.prefetch).
+     pub fn l2Segments(o: Ops, table: u64, n: usize, grid: usize, threads: usize, chunk: u32, bulk: bool) !void {
+diff --git a/zig/src/families/deepseek_v41/rowmode.zig b/zig/src/families/deepseek_v41/rowmode.zig
+index e951c69f..41f70798 100644
+--- a/zig/src/families/deepseek_v41/rowmode.zig
++++ b/zig/src/families/deepseek_v41/rowmode.zig
+@@ -106,7 +106,7 @@ pub const Rewriter = struct {
+                 if (b.a < 0 or b.n < 1 or b.a + b.n > w.R) return error.BadCall;
+                 try w.blocks.put(w.a, args[0].arg.t.role.buf, b);
+             }
+-            if (eq(c.name, "glue.counts")) {
++            if (eq(c.name, "glue.counts") or eq(c.name, "glue.iota_vis")) {
+                 // [sel, counts, positions int64 [R], ratio]: each row's own position
+                 if (args.len != 4) return error.BadCall;
+                 args[2].arg = w.col(.pos);
+diff --git a/zig/src/families/deepseek_v41/rows_test.zig b/zig/src/families/deepseek_v41/rows_test.zig
+index f85812f0..62507687 100644
+--- a/zig/src/families/deepseek_v41/rows_test.zig
++++ b/zig/src/families/deepseek_v41/rows_test.zig
+@@ -317,7 +317,7 @@ fn pyExpect(cfg: *const Config, R: i64, end: i64, budget: i64) Counts {
+ }
+ 
+ fn servedOptions(limit: i64) block.Options {
+-    var o: block.Options = .{ .limit = limit, .r1 = true, .expert_topp = 0.85, .index_budget = 64 << 20, .rows = true, .rope_rows = limit + 2048 };
++    var o: block.Options = .{ .limit = limit, .r1 = true, .expert_topp = 0.85, .index_budget = 64 << 20, .rows = true, .rope_rows = limit + 2048, .short_idx_skip = false };
+     o.pool = poolOf(limit, false);
+     return o;
+ }
+@@ -560,6 +560,44 @@ test "TF_DSV41_ROUND_GRAPH=split on the served row window: head + tail = the win
+     };
+ }
+ 
++test "short_idx_skip (0050): skips all 8 indexers at <=512, ratio-2 (3) at <=1024, 0 at >1024, and rewrites iota_vis in rowmode" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const w = try widths(a);
++    const cfg: Config = .{};
++    var backbone: [40]u32 = undefined;
++    for (&backbone, 0..) |*l, i| l.* = @intCast(i);
++    var o: block.Options = .{ .limit = 8192, .r1 = true, .expert_topp = 0.85, .branches = true, .short_idx_skip = true };
++    o.pool = poolOf(o.limit, false);
++    const pts = o.pool.?.pts;
++    const s: graphs.Settings = .{};
++    const cases = [_]struct { last: u64, want_iota: usize, want_scores: usize }{
++        .{ .last = 100, .want_iota = 8, .want_scores = 0 },
++        .{ .last = 600, .want_iota = 3, .want_scores = 5 },
++        .{ .last = 1500, .want_iota = 0, .want_scores = 8 },
++    };
++    for (cases) |tc| {
++        const ctx = graphs.bucketOf(tc.last, s.bucket, s.grow);
++        const start = graphs.emitStart(4, ctx, s, @intCast(o.limit));
++        const one = try block.emit(a, &cfg, &w, o, &backbone, 4, start, true);
++        const rows = try rowmode.transform(a, one, 4, .{ .slots = S, .rmax = rmax, .pts = pts });
++        var n_iota: usize = 0;
++        var n_scores: usize = 0;
++        for (rows) |c| {
++            if (c.glue and std.mem.eql(u8, c.name, "glue.iota_vis")) {
++                n_iota += 1;
++                try testing.expectEqualStrings(rowmode.table_role, c.args[2].arg.t.role.buf);
++            }
++            if (c.triton and (std.mem.eql(u8, c.name, "_scores") or std.mem.eql(u8, c.name, "_scores_b"))) {
++                n_scores += 1;
++            }
++        }
++        try testing.expectEqual(tc.want_iota, n_iota);
++        try testing.expectEqual(tc.want_scores, n_scores);
++    }
++}
++
+ test {
+     _ = graphs; // graphs.zig's own tests (the room rule, the bucket ends)
+     _ = @import("forms_inplace.zig"); // TF_DSV41_FORMS_INPLACE's binding
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 9423dc30..6ae3f68e 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -199,7 +199,7 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v10-p0049b\x00");
++        h.update("dsv41-calib-v10-p0050\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+@@ -262,6 +262,7 @@ pub const Served = struct {
+             "TF_DSV41_MARKOV_PARTS",
+             "TF_DSV41_MARKOV_TAIL",
+             "TF_DSV41_MARKOV_FULL",
++            "TF_DSV41_SHORT_IDX_SKIP",
+         };
+         const env = @import("sys").environment;
+         for (keys) |k| {
+diff --git a/zig/src/families/deepseek_v41/serve_knobs.zig b/zig/src/families/deepseek_v41/serve_knobs.zig
+index 4fc47703..3d55bd5e 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs.zig
+@@ -100,6 +100,11 @@ pub fn indexBound(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_INDEX_BOUND", get("TF_DSV41_INDEX_BOUND"), false);
+ }
+ 
++/// TF_DSV41_SHORT_IDX_SKIP (1 by default): skip decode indexer scoring/top-k when end <= ratio * index_topk.
++pub fn shortIdxSkip(get: Get) !bool {
++    return @import("sys").environment.value(bool, "TF_DSV41_SHORT_IDX_SKIP", get("TF_DSV41_SHORT_IDX_SKIP"), true);
++}
++
+ /// TF_DSV41_PREFETCH_AHEAD (0 by default): the next prompt segment's Engram reads before this one runs.
+ pub fn prefetchAhead(get: Get) !bool {
+     return @import("sys").environment.value(bool, "TF_DSV41_PREFETCH_AHEAD", get("TF_DSV41_PREFETCH_AHEAD"), false);
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 2ce359ab..68606f4b 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -7,6 +7,7 @@ const Forward = @import("forward.zig").Forward;
+ const env = pk.env;
+ const gmGu2 = pk.gmGu2;
+ const indexBound = pk.indexBound;
++const shortIdxSkip = pk.shortIdxSkip;
+ const indexBudget = pk.indexBudget;
+ const kvNormStore = pk.kvNormStore;
+ const mhcPfRows = pk.mhcPfRows;
+@@ -84,6 +85,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.pf_tbo = try pfTbo(&env);
+     f.opts.stream_rb = try streamRb(&env);
+     f.opts.index_bound = try indexBound(&env);
++    f.opts.short_idx_skip = try shortIdxSkip(&env);
+     // TF_DSV41_BRANCHES: the side stream exists before any capture
+     if (f.branches == null) f.branches = try @import("branches.zig").install(f.gpa, f, rank);
+     // TF_DSV41_PF_OVERLAP: the pieces' exchanges go on the branches' side stream (one peer: TP=2)
+@@ -129,6 +131,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     log.info("KV norm/store fusion: {s}", .{if (f.opts.kv_norm_store) "on" else "off"});
+     log.info("router grouping/rotation fusion: {s}", .{if (f.opts.router_group_rot) "on" else "off"});
+     if (f.opts.index_bound) log.info("index bound: decode index scores stop at each row's own keys (_scores_b)", .{});
++    if (f.opts.short_idx_skip) log.info("short-context indexer skip: visible-prefix iota_vis when end <= ratio * index_topk (TF_DSV41_SHORT_IDX_SKIP)", .{});
+     if (f.opts.x3ld_epi) log.info("x3ld epilogues: gateup_epilogue / down_combine fused into the decode expert streamer (TF_DSV41_X3LD_EPI)", .{});
+     if (f.opts.stream_rb == 1) log.info("stream top-k: _stream_pf (the next tile's key loads issued ahead)", .{});
+     if (f.opts.stream_rb > 1) log.info("stream top-k: {d} rows a program (_stream_rb{d})", .{ f.opts.stream_rb, f.opts.stream_rb });
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index edce9d1d..12fbbce6 100644
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -75,6 +75,7 @@ fn Rules(comptime Rule: type) type {
+             .{ .name = "TF_DSV41_PF_OVERLAP_SITE", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PF_TBO", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_INDEX_BOUND", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
++            .{ .name = "TF_DSV41_SHORT_IDX_SKIP", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_X3LD_EPI", .scope = .dsv41, .kind = .flag, .trim = " ", .forms = "0 or 1" },
+             .{ .name = "TF_DSV41_PF_DENSE", .scope = .dsv41, .kind = .word, .words = &.{ "off", "0", "no", "false", "fused" }, .word_values = &.{ 0, 0, 0, 0, 1 }, .fold = true, .trim = " ", .forms = "off or 0 or no or false or fused" },
+             .{ .name = "TF_DSV41_GM_V2", .scope = .dsv41, .kind = .word, .words = &.{ "0", "1", "split" }, .fold = false, .trim = " \t", .forms = "0 or 1 or split" },
+-- 
+2.43.0
+

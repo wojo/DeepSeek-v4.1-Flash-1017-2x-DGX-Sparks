@@ -1,0 +1,1323 @@
+From 5a91b0e65fb28f4517ef74133f1dea709293ae91 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:39:52 +0200
+Subject: [PATCH 52/58] dsv41: 0052 width-indexed DSpark portfolio
+ (W1/W2/W3/W5) and decoupled FULL emission depth J
+
+---
+ zig/kernels/cuda/deepseek_v41/sampling.cu     |  10 +-
+ zig/src/families/deepseek_v41/aot_needs.zig   |   8 +
+ zig/src/families/deepseek_v41/calib_gpu.zig   |  69 ++++---
+ .../families/deepseek_v41/draft/calib_env.zig |   8 +
+ zig/src/families/deepseek_v41/draft/costs.zig |  17 +-
+ zig/src/families/deepseek_v41/draft/depth.zig | 134 +++++++++++---
+ zig/src/families/deepseek_v41/draft/lanes.zig |   4 +-
+ zig/src/families/deepseek_v41/dspark_dev.zig  |  13 +-
+ zig/src/families/deepseek_v41/dspark_rows.zig |  14 +-
+ .../families/deepseek_v41/dspark_slots.zig    | 175 ++++++++++++++----
+ .../deepseek_v41/dspark_slots_device.zig      | 104 +++++++----
+ .../deepseek_v41/sampling_kernels.zig         |   6 +-
+ .../families/deepseek_v41/serve_engine.zig    |   6 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   4 +
+ 14 files changed, 420 insertions(+), 152 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index b59043fb..4b04c0ec 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -2732,13 +2732,15 @@ extern "C" __global__ void __launch_bounds__(256)
+ dsv41_ds_conf_finalize(const unsigned short* __restrict__ hid, const float* __restrict__ cw,
+                        const unsigned short* __restrict__ w1,
+                        const long long* __restrict__ row_ids, const int* __restrict__ out_tok,
+-                       int D, int R_mk, int S, int width, int vocab,
++                       int D, int R_mk, int S, int width, int emit_j, int vocab,
+                        float* __restrict__ out_conf) {
+     using namespace dsv41_sampling_gpu;
+     __shared__ float s_red[8];
+-    const int row = blockIdx.x;
+-    const int s = row / width;
+-    const int i = row - s * width;
++    const int idx = blockIdx.x;
++    const int ej = (emit_j > 0 && emit_j <= width) ? emit_j : width;
++    const int s = idx / ej;
++    const int i = idx - s * ej;
++    const int row = s * width + i;
+     const int tid = threadIdx.x;
+     const int lane = tid & 31;
+     const int warp = tid >> 5;
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index 1f0e48ab..35622dd4 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -414,6 +414,14 @@ pub fn enumerate(gpa: std.mem.Allocator, n: *Needs, cfg: *const Config, w: *cons
+         if (sv.slot_drafts) {
+             var k: i64 = 1;
+             while (k <= sv.group) : (k += 1) _ = try n.program(try dspark_emit.emitPassSlots(pb, cfg, w, sv.o, cfg.dspark_block, k, sv.slots));
++            const pf = try @import("dspark_slots.zig").portfolioFromEnv(cfg.dspark_block);
++            for (1..6) |pw| {
++                const pwu: u32 = @intCast(pw);
++                if (!pf.widths[pw] or pwu == cfg.dspark_block) continue;
++                const pwg = @import("dspark_slots.zig").narrowGroup(@intCast(sv.slots), pwu);
++                var pk: i64 = 1;
++                while (pk <= pwg) : (pk += 1) _ = try n.program(try dspark_emit.emitPassSlots(pb, cfg, w, sv.o, @intCast(pwu), pk, sv.slots));
++            }
+             // TF_DSV41_DRAFT_CHAIN's `_chain`, with and without the confidence head; WORLD x k candidates a row
+             const world: i64 = sv.o.world;
+             const c = world * @min(64, @divTrunc(128, world));
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index 16991150..6733b7ab 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -58,7 +58,7 @@ fn slotSlice(ids: []const u32, i: usize, n: usize) []const u32 {
+ /// Rank 0: the measurement on the loaded engine; the followers run it through the plan link.
+ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method, rows_cap: u64) !Measured {
+     const t_measure_start = ph.nowNs();
+-    const soft_deadline_ns = t_measure_start + 26 * std.time.ns_per_s;
++    const soft_deadline_ns = t_measure_start + 24 * std.time.ns_per_s;
+     const gt = &m.gt;
+     const f = &m.f;
+     const tgt = gt.target();
+@@ -140,9 +140,10 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+     const all = try gpa.alloc(i64, samples.len * w);
+     defer gpa.free(all);
+     try f.calibGather(samples, all);
+-    // Direct interleaved graphed sampled FULL3/FULL5 D[S, W] + sparse sampled V[S, R] calibration (burst-immune).
++    // Direct interleaved graphed sampled D[S, W] (portfolio W=1..5) + sparse sampled V[S, R] calibration (burst-immune).
+     var draft_narrow: [costs_mod.max_draft_slots]f64 = @splat(0.0);
+     var draft_wide: [costs_mod.max_draft_slots]f64 = @splat(0.0);
++    var draft_by_w: [costs_mod.max_draft_widths][costs_mod.max_draft_slots]f64 = @splat(@splat(0.0));
+     var verify_multi: [costs_mod.max_draft_slots][costs_mod.slot_rows]f64 = @splat(@splat(0.0));
+     const have_dsw = try measureSampledMatrices(
+         gpa,
+@@ -160,6 +161,7 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+         soft_deadline_ns,
+         &draft_narrow,
+         &draft_wide,
++        &draft_by_w,
+         &verify_multi,
+     );
+     for (0..n_calib) |i| {
+@@ -185,6 +187,7 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+     if (have_dsw) {
+         out.costs.draft_narrow = draft_narrow;
+         out.costs.draft_wide = draft_wide;
++        out.costs.draft_by_w = draft_by_w;
+         if (draft_narrow[0] > 0.0) {
+             out.costs.draft = draft_narrow[0];
+         } else if (draft_wide[0] > 0.0) {
+@@ -215,10 +218,11 @@ fn measureSampledMatrices(
+     deadline_ns: u64,
+     draft_narrow: *[costs_mod.max_draft_slots]f64,
+     draft_wide: *[costs_mod.max_draft_slots]f64,
++    draft_by_w: *[costs_mod.max_draft_widths][costs_mod.max_draft_slots]f64,
+     verify_out: *[costs_mod.max_draft_slots][costs_mod.slot_rows]f64,
+ ) !bool {
+     const dsd = @import("dspark_dev.zig");
+-    const DShape = struct { s: u32, wide: bool };
++    const DShape = struct { s: u32, w: u32 };
+     const VCell = struct { s: u32, r: u32 };
+ 
+     // 1. Prepare active D[S, W] shapes if DSpark device path is active.
+@@ -236,7 +240,7 @@ fn measureSampledMatrices(
+         samp_asks[i] = .{ .slot = @intCast(i), .anchor = slot_ids[i][l - 1], .start = p0, .params = dspark.Params.of(smp, p0) };
+         props[i] = .{ .drafts = dbuf[i][0..block], .conf = cbuf[i][0..block] };
+     }
+-    var d_shapes: [8]DShape = undefined;
++    var d_shapes: [16]DShape = undefined;
+     var n_d: usize = 0;
+     var use_full_asks = false;
+     var have_dsw = false;
+@@ -247,22 +251,30 @@ fn measureSampledMatrices(
+             try pp.propose(greedy_asks[0..1], props[0..1]);
+         }
+         use_full_asks = (d.mk_full > 0 and f.cfg.dspark_markov_rank == 256 and !sp.draft_temp_adapt and sp.draft_temp_scale > 0.0);
+-        if (sp.narrow > 0) {
+-            const sn_max: u32 = @min(max_s, sp.narrow_group);
+-            for (1..sn_max + 1) |s| {
+-                d_shapes[n_d] = .{ .s = @intCast(s), .wide = false };
+-                n_d += 1;
+-            }
+-            const sw_max: u32 = @min(max_s, sp.group);
+-            for (1..sw_max + 1) |s| {
+-                d_shapes[n_d] = .{ .s = @intCast(s), .wide = true };
+-                n_d += 1;
+-            }
+-        } else {
+-            const sw_max: u32 = @min(max_s, sp.group);
+-            for (1..sw_max + 1) |s| {
+-                d_shapes[n_d] = .{ .s = @intCast(s), .wide = true };
+-                n_d += 1;
++        // Enumerate runtime-selectable (S, W) cells cleanly within 16-slot budget.
++        for (1..max_s + 1) |s_usize| {
++            const s: u32 = @intCast(s_usize);
++            const ws = [_]u32{ 1, 2, 3, block };
++            for (ws) |w_cand| {
++                if (w_cand == 0 or w_cand > block or !sp.hasWidth(w_cand) or s > sp.activeGroup(w_cand)) continue;
++                // Keep only economically relevant portfolio cells (or forced width).
++                const relevant = (sp.force_w == w_cand) or
++                    (w_cand == 1 and sp.w1_on and s >= 3) or
++                    (w_cand == 2 and sp.w2_on and s >= 2) or
++                    (w_cand == sp.narrow and sp.narrow > 0) or
++                    (w_cand == block and (s <= 2 or sp.narrow == 0));
++                if (!relevant) continue;
++                var dup = false;
++                for (d_shapes[0..n_d]) |ex| {
++                    if (ex.s == s and ex.w == w_cand) {
++                        dup = true;
++                        break;
++                    }
++                }
++                if (!dup and n_d < d_shapes.len) {
++                    d_shapes[n_d] = .{ .s = s, .w = w_cand };
++                    n_d += 1;
++                }
+             }
+         }
+         have_dsw = n_d > 0;
+@@ -307,7 +319,7 @@ fn measureSampledMatrices(
+         const sp = slot_pass_opt.?;
+         const pp = pass_opt.?;
+         for (d_shapes[0..n_d]) |sh| {
+-            sp.calib_width_override = if (sh.wide or sp.narrow == 0) block else sp.narrow;
++            sp.calib_width_override = sh.w;
+             for (0..2) |_| try pp.propose(d_asks[0..sh.s], props[0..sh.s]);
+         }
+         sp.calib_width_override = null;
+@@ -344,7 +356,7 @@ fn measureSampledMatrices(
+             const pp = pass_opt.?;
+             const d = sp.dev.?;
+             for (d_shapes[0..n_d]) |sh| {
+-                const target_w: u32 = if (sh.wide or sp.narrow == 0) block else sp.narrow;
++                const target_w: u32 = sh.w;
+                 sp.calib_width_override = target_w;
+                 if (use_full_asks and d.fullReady(target_w, sh.s)) expected_full_total += 1;
+                 const t0 = try f.calibMark();
+@@ -408,10 +420,11 @@ fn measureSampledMatrices(
+             }
+             const med = try cm.statistic(buf[0..done_passes], .median);
+             const ms = @as(f64, @floatFromInt(costs_mod.roundEven(med * 1000.0))) / 1000.0;
+-            if (sh.wide) {
++            if (sh.w < costs_mod.max_draft_widths) draft_by_w[sh.w][sh.s - 1] = ms;
++            if (sh.w == block) {
+                 draft_wide[sh.s - 1] = ms;
+                 if (sp.narrow == 0) draft_narrow[sh.s - 1] = ms;
+-            } else {
++            } else if (sh.w == sp.narrow) {
+                 draft_narrow[sh.s - 1] = ms;
+             }
+         }
+@@ -510,10 +523,12 @@ pub fn boot(gpa: Allocator, io: std.Io, m: *model.Model, dir: []const u8, k: cal
+         wr.print("{s}{d:.1}", .{ if (first) "" else ", ", got.costs.windowMs(r) }) catch {};
+         first = false;
+     };
+-    log.info("dsv41 calibration (zig): draft {d:.2} ms (narrow=[{d:.2},{d:.2},{d:.2},{d:.2}] wide=[{d:.2},{d:.2},{d:.2},{d:.2}]), slot {d:.2} ms, verify {s} ms, sampled V[S,R] S1(1/4/6)={d:.1}/{d:.1}/{d:.1} S2(3/4/8)={d:.1}/{d:.1}/{d:.1} S3(6/10)={d:.1}/{d:.1} S4(6/7/8/12)={d:.1}/{d:.1}/{d:.1}/{d:.1} ms, measured in {d:.1} s{s}{s}{s}", .{
++    log.info("dsv41 calibration (zig): draft {d:.2} ms (W1=[{d:.2},{d:.2}] W2=[{d:.2},{d:.2},{d:.2}] W3=[{d:.2},{d:.2},{d:.2},{d:.2}] W5=[{d:.2},{d:.2}]), slot {d:.2} ms, verify {s} ms, sampled V[S,R] S1(1/4/6)={d:.1}/{d:.1}/{d:.1} S2(3/4/8)={d:.1}/{d:.1}/{d:.1} S3(6/10)={d:.1}/{d:.1} S4(6/7/8/12)={d:.1}/{d:.1}/{d:.1}/{d:.1} ms, measured in {d:.1} s{s}{s}{s}", .{
+         got.costs.draft,
+-        got.costs.draft_narrow[0], got.costs.draft_narrow[1], got.costs.draft_narrow[2], got.costs.draft_narrow[3],
+-        got.costs.draft_wide[0], got.costs.draft_wide[1], got.costs.draft_wide[2], got.costs.draft_wide[3],
++        got.costs.draft_by_w[1][2], got.costs.draft_by_w[1][3],
++        got.costs.draft_by_w[2][1], got.costs.draft_by_w[2][2], got.costs.draft_by_w[2][3],
++        got.costs.draft_by_w[3][0], got.costs.draft_by_w[3][1], got.costs.draft_by_w[3][2], got.costs.draft_by_w[3][3],
++        got.costs.draft_by_w[5][0], got.costs.draft_by_w[5][1],
+         got.costs.slot, wr.buffered(),
+         got.costs.verify_multi[0][0], got.costs.verify_multi[0][3], got.costs.verify_multi[0][5],
+         got.costs.verify_multi[1][2], got.costs.verify_multi[1][3], got.costs.verify_multi[1][7],
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index 87e93325..0ecdbc6c 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -93,6 +93,9 @@ pub fn shared(gpa: Allocator, c: Costs) !Costs {
+     for (0..costs_mod.max_draft_slots) |i| {
+         out.draft_narrow[i] = if (c.draft_narrow[i] > 0.0) @as(f64, @floatFromInt(costs_mod.roundEven(c.draft_narrow[i] * 1000.0))) / 1000.0 else 0.0;
+         out.draft_wide[i] = if (c.draft_wide[i] > 0.0) @as(f64, @floatFromInt(costs_mod.roundEven(c.draft_wide[i] * 1000.0))) / 1000.0 else 0.0;
++        for (0..costs_mod.max_draft_widths) |w| {
++            out.draft_by_w[w][i] = if (c.draft_by_w[w][i] > 0.0) @as(f64, @floatFromInt(costs_mod.roundEven(c.draft_by_w[w][i] * 1000.0))) / 1000.0 else 0.0;
++        }
+         for (0..costs_mod.slot_rows) |r| {
+             out.verify_multi[i][r] = if (c.verify_multi[i][r] > 0.0) @as(f64, @floatFromInt(costs_mod.roundEven(c.verify_multi[i][r] * 1000.0))) / 1000.0 else 0.0;
+         }
+@@ -197,6 +200,7 @@ pub fn store(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, c: Costs,
+         .slot = c.slot,
+         .draft_narrow = c.draft_narrow,
+         .draft_wide = c.draft_wide,
++        .draft_by_w = c.draft_by_w,
+         .verify_multi = c.verify_multi,
+         .engine = "zig",
+         .meta = .{
+@@ -238,6 +242,10 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
+     s.sampled_cal = try @import("sys").environment.value(bool, "TF_DSV41_SAMPLED_CAL", get("TF_DSV41_SAMPLED_CAL"), s.sampled_cal);
+     s.diag = try @import("sys").environment.value(bool, "TF_DSV41_DIAG", get("TF_DSV41_DIAG"), s.diag);
+     s.narrow_width = try @import("sys").environment.value(usize, "TF_DSV41_DSPARK_NARROW", get("TF_DSV41_DSPARK_NARROW"), 0);
++    s.w2_on = try @import("sys").environment.value(bool, "TF_DSV41_DSPARK_W2", get("TF_DSV41_DSPARK_W2"), true);
++    s.w1_on = try @import("sys").environment.value(bool, "TF_DSV41_DSPARK_W1", get("TF_DSV41_DSPARK_W1"), false);
++    s.force_w = try @import("sys").environment.value(u32, "TF_DSV41_DSPARK_FORCE_W", get("TF_DSV41_DSPARK_FORCE_W"), 0);
++    s.emit_j = try @import("sys").environment.value(u32, "TF_DSV41_DSPARK_EMIT_J", get("TF_DSV41_DSPARK_EMIT_J"), 0);
+     return s;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/costs.zig b/zig/src/families/deepseek_v41/draft/costs.zig
+index 6f60174d..04e67cd2 100644
+--- a/zig/src/families/deepseek_v41/draft/costs.zig
++++ b/zig/src/families/deepseek_v41/draft/costs.zig
+@@ -5,10 +5,12 @@ const Allocator = std.mem.Allocator;
+ pub const max_rows = 64; // the widest row-graph bucket (TF_DSV41_GRAPH_ROWS_MAX)
+ pub const slot_rows = 16; // a slot's window at most (MAX_ROWS)
+ pub const max_draft_slots = 4; // reachable D[S, W] draft table width (S = 1..4)
++pub const max_draft_widths = 6; // indexed by width W = 1..5
+ pub const wide = [_]u32{ 24, 32, 48, 64 }; // the shared buckets calib.py times on several slots
+ 
+ /// `verify[r - 1]`: ms of a window of r rows in total; `draft`: one DSpark pass; `slot`: each further slot's ms.
+ /// `draft_narrow[s - 1]` / `draft_wide[s - 1]`: direct graphed D[S, W] pass ms for S=1..4 (0.0 = fallback to `draft`).
++/// `draft_by_w[w][s - 1]`: width-indexed graphed D[S, W] pass ms for W=1..5, S=1..4 (0.0 = fallback).
+ /// `verify_multi[s - 1][r - 1]`: sampled multi-stream V[S, R] ms for S=1..4, R=1..16 (0.0 = fallback to rowsMs + slot*(S-1)).
+ pub const Costs = struct {
+     verify: []f64,
+@@ -16,6 +18,7 @@ pub const Costs = struct {
+     slot: f64 = 0.0,
+     draft_narrow: [max_draft_slots]f64 = @splat(0.0),
+     draft_wide: [max_draft_slots]f64 = @splat(0.0),
++    draft_by_w: [max_draft_widths][max_draft_slots]f64 = @splat(@splat(0.0)),
+     verify_multi: [max_draft_slots][slot_rows]f64 = @splat(@splat(0.0)),
+ 
+     pub fn deinit(c: *Costs, gpa: Allocator) void {
+@@ -29,7 +32,17 @@ pub const Costs = struct {
+     }
+ 
+     pub fn clone(c: Costs, gpa: Allocator) !Costs {
+-        return .{ .verify = try gpa.dupe(f64, c.verify), .draft = c.draft, .slot = c.slot, .draft_narrow = c.draft_narrow, .draft_wide = c.draft_wide, .verify_multi = c.verify_multi };
++        return .{ .verify = try gpa.dupe(f64, c.verify), .draft = c.draft, .slot = c.slot, .draft_narrow = c.draft_narrow, .draft_wide = c.draft_wide, .draft_by_w = c.draft_by_w, .verify_multi = c.verify_multi };
++    }
++
++    /// Direct D[S, W] draft pass ms for `windows` slots and explicit `width` (1..5), falling back cleanly.
++    pub fn draftMsForWidth(c: Costs, windows: u64, width: u32) f64 {
++        const idx: usize = @intCast(@max(1, @min(windows, max_draft_slots)) - 1);
++        if (width >= 1 and width < max_draft_widths) {
++            const v = c.draft_by_w[width][idx];
++            if (v > 0.0) return v;
++        }
++        return c.draftMs(windows, width > 3);
+     }
+ 
+     /// Direct D[S, W] draft pass ms for `windows` slots and `wide` (true=W_wide, false=W_narrow), falling back to `draft`.
+@@ -100,6 +113,7 @@ pub const Costs = struct {
+             slot: f64 = 0.0,
+             draft_narrow: [max_draft_slots]f64 = @splat(0.0),
+             draft_wide: [max_draft_slots]f64 = @splat(0.0),
++            draft_by_w: [max_draft_widths][max_draft_slots]f64 = @splat(@splat(0.0)),
+             verify_multi: [max_draft_slots][slot_rows]f64 = @splat(@splat(0.0)),
+         };
+         const parsed = try std.json.parseFromSlice(File, gpa, bytes, .{ .ignore_unknown_fields = true });
+@@ -111,6 +125,7 @@ pub const Costs = struct {
+             .slot = parsed.value.slot,
+             .draft_narrow = parsed.value.draft_narrow,
+             .draft_wide = parsed.value.draft_wide,
++            .draft_by_w = parsed.value.draft_by_w,
+             .verify_multi = parsed.value.verify_multi,
+         };
+         errdefer c.deinit(gpa);
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index d2ba6e58..82e56ebc 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -27,6 +27,10 @@ pub const Settings = struct {
+     sampled_cal: bool = false, // TF_DSV41_SAMPLED_CAL: separate greedy (T=0) and sampled (T>0) calibration
+     diag: bool = false, // TF_DSV41_DIAG: compact row-bucket & margin calibration summary logs
+     narrow_width: usize = 0, // TF_DSV41_DSPARK_NARROW: adaptive narrow width (0 = off) for width-aware D[S,W] pricing
++    w2_on: bool = true, // TF_DSV41_DSPARK_W2: include W=2 (FULL2) in S>=2 portfolio
++    w1_on: bool = false, // TF_DSV41_DSPARK_W1: include W=1 (FULL1) challenger in S>=3 portfolio
++    force_w: u32 = 0, // TF_DSV41_DSPARK_FORCE_W: force explicit width W (1..block) for controlled ablations
++    emit_j: u32 = 0, // TF_DSV41_DSPARK_EMIT_J: decoupled FULL emission depth J (0 => J==W, else min(J,W))
+ };
+ 
+ /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
+@@ -92,6 +96,7 @@ pub const Slot = struct {
+     used_len: usize = 0,
+     drafted: bool = false,
+     draft_wide: bool = false,
++    draft_width: u32 = 0,
+     sampled: bool = false,
+     first: ?First = null, // a zero-depth round's first draft, until its bonus
+     q1: ?f64 = null,
+@@ -124,7 +129,7 @@ pub const Slot = struct {
+     }
+ };
+ 
+-const Acc = struct { slot: u32, tokens: f64, rows: u64, drafted: bool, draft_wide: bool = false, sampled: bool = false };
++const Acc = struct { slot: u32, tokens: f64, rows: u64, drafted: bool, draft_wide: bool = false, draft_width: u32 = 0, sampled: bool = false };
+ 
+ pub const Depth = struct {
+     gpa: Allocator,
+@@ -152,6 +157,8 @@ pub const Depth = struct {
+     diag_rounds: u64 = 0,
+     diag_wide_picks: u64 = 0,
+     diag_narrow_picks: u64 = 0,
++    diag_w_picks: [6]u64 = @splat(0),
++    last_round_width: u32 = 0,
+     diag_zero_depth: u64 = 0,
+ 
+     const costs_rows = 64;
+@@ -265,7 +272,8 @@ pub const Depth = struct {
+         }
+         st.useWithMargin(conf[0..k], if (is_sampled) margins else &.{});
+         st.drafted = true;
+-        st.draft_wide = (d.set.narrow_width == 0 or conf.len > d.set.narrow_width);
++        st.draft_width = if (d.last_round_width > 0) d.last_round_width else @intCast(@min(conf.len, 5));
++        st.draft_wide = (d.set.narrow_width == 0 or st.draft_width > d.set.narrow_width);
+         return k;
+     }
+ 
+@@ -291,23 +299,73 @@ pub const Depth = struct {
+     }
+ 
+     pub fn roundMsRegime(d: *const Depth, rows: u64, windows: u64, drafted: bool, is_wide: bool, is_sampled: bool) f64 {
+-        return d.costs.verifyMsFor(windows, @intCast(rows), is_sampled) +
+-            (if (drafted) d.costs.draftMs(windows, is_wide) else 0.0) + (if (d.set.joint == 2) d.set.host_ms else 0.0);
++        return d.roundMsWidthRegime(rows, windows, drafted, if (is_wide) 5 else @intCast(@max(d.set.narrow_width, 3)), is_sampled);
+     }
+ 
+-    /// Causal aggregate width economics: chooses `wide` (e.g. FULL5) over `narrow` (FULL3) only if feasible
+-    /// and predicted aggregate utility U(W) = max_k E[tok]/round_ms(W) improves by >= 1%. Forces narrow at S > max_wide_group.
++    pub fn roundMsWidthRegime(d: *const Depth, rows: u64, windows: u64, drafted: bool, draft_width: u32, is_sampled: bool) f64 {
++        const d_ms = if (!drafted) 0.0 else if (draft_width >= 1 and draft_width <= 5)
++            d.costs.draftMsForWidth(windows, draft_width)
++        else
++            d.costs.draftMs(windows, d.set.narrow_width == 0);
++        return d.costs.verifyMsFor(windows, @intCast(rows), is_sampled) + d_ms + (if (d.set.joint == 2) d.set.host_ms else 0.0);
++    }
++
++    /// Causal aggregate width economics across the eligible width portfolio for S active slots.
++    /// S=1: {3, 5}; S=2: {2 (if w2), 3, 5}; S=3,4: {1 (if w1), 2 (if w2), 3}.
+     pub fn chooseDraftWidth(d: *Depth, slot_ids: []const u32, is_sampled: []const bool, narrow: u32, wide: u32, max_wide_group: u32) u32 {
+-        if (narrow == 0 or narrow >= wide or slot_ids.len == 0) return wide;
++        if (slot_ids.len == 0) return wide;
+         const S = slot_ids.len;
+-        if (S > max_wide_group) return narrow;
++        if (d.set.force_w >= 1 and d.set.force_w <= wide and S * d.set.force_w <= 16) {
++            const fw = d.set.force_w;
++            d.last_round_width = fw;
++            if (fw < d.diag_w_picks.len) d.diag_w_picks[fw] += 1;
++            return fw;
++        }
++        if (narrow == 0 and !d.set.w2_on and !d.set.w1_on) {
++            d.last_round_width = wide;
++            return wide;
++        }
++        var cands_buf: [6]u32 = undefined;
++        var nc: usize = 0;
++        if (d.set.w1_on and S >= 3 and 1 <= wide and S * 1 <= 16) {
++            cands_buf[nc] = 1;
++            nc += 1;
++        }
++        if (d.set.w2_on and S >= 2 and 2 <= wide and S * 2 <= 16) {
++            cands_buf[nc] = 2;
++            nc += 1;
++        }
++        if (narrow >= 1 and narrow < wide and S * narrow <= 16) {
++            if (std.mem.indexOfScalar(u32, cands_buf[0..nc], narrow) == null) {
++                cands_buf[nc] = narrow;
++                nc += 1;
++            }
++        }
++        if (S <= max_wide_group and S * wide <= 16 and (S <= 2 or narrow == 0)) {
++            if (std.mem.indexOfScalar(u32, cands_buf[0..nc], wide) == null) {
++                cands_buf[nc] = wide;
++                nc += 1;
++            }
++        }
++        if (nc == 0) {
++            const fb: u32 = if (narrow > 0 and S * narrow <= 16) narrow else wide;
++            d.last_round_width = fb;
++            return fb;
++        }
++        std.mem.sort(u32, cands_buf[0..nc], {}, std.sort.asc(u32));
++        if (nc == 1) {
++            const only_w = cands_buf[0];
++            d.last_round_width = only_w;
++            if (only_w < d.diag_w_picks.len) d.diag_w_picks[only_w] += 1;
++            if (only_w == wide) d.diag_wide_picks += 1 else d.diag_narrow_picks += 1;
++            return only_w;
++        }
+         var any_sampled = false;
+         for (is_sampled) |sm| any_sampled = any_sampled or sm;
+-        // Build causal per-slot survival estimates q_hat[s][0..wide] from slot EMA + position decay prior for unseen tails.
+         var qmat: [16][5]f64 = undefined;
+         const cap_w: usize = @min(@as(usize, wide), 5);
+         const tail_cap: f64 = if (S == 1 and any_sampled) 0.97 else 0.92;
+-        const wide_thresh: f64 = if (S == 1 and any_sampled) 1.002 else 1.01;
++        const step_up_thresh: f64 = if (S == 1 and any_sampled) 1.002 else 1.005;
+         for (slot_ids, 0..) |sl, si| {
+             const sm = if (si < is_sampled.len) is_sampled[si] else any_sampled;
+             const st_opt = if (sl < d.slots.items.len) d.slots.items[sl] else null;
+@@ -317,7 +375,6 @@ pub const Depth = struct {
+                     if (st.q_seen[j]) {
+                         qmat[si][j] = st.q_ema[j];
+                     } else if (j > 0) {
+-                        // Shrink unseen tail position toward previous position * empirical position factor ratio.
+                         const f_prev = @max(cal.factor(j - 1), 0.1);
+                         const f_cur = cal.factor(j);
+                         qmat[si][j] = @min(@max(qmat[si][j - 1] * @min(f_cur / f_prev, tail_cap), 0.05), calib.q_max);
+@@ -330,25 +387,40 @@ pub const Depth = struct {
+                 }
+             }
+         }
+-        const u_narrow = d.evalWidthUtility(S, qmat[0..S], @min(@as(usize, narrow), cap_w), false, any_sampled);
+-        const u_wide = d.evalWidthUtility(S, qmat[0..S], cap_w, true, any_sampled);
+-        const pick_wide = u_wide >= u_narrow * wide_thresh;
+-        if (pick_wide) d.diag_wide_picks += 1 else d.diag_narrow_picks += 1;
+-        return if (pick_wide) wide else narrow;
++        var best_w = cands_buf[0];
++        var best_u = d.evalWidthUtility(S, qmat[0..S], best_w, any_sampled);
++        for (cands_buf[1..nc]) |cand_w| {
++            const u = d.evalWidthUtility(S, qmat[0..S], cand_w, any_sampled);
++            if (u >= best_u * step_up_thresh) {
++                best_w = cand_w;
++                best_u = u;
++            }
++        }
++        d.last_round_width = best_w;
++        if (best_w < d.diag_w_picks.len) d.diag_w_picks[best_w] += 1;
++        if (best_w == wide) d.diag_wide_picks += 1 else d.diag_narrow_picks += 1;
++        return best_w;
+     }
+ 
+-    fn evalWidthUtility(d: *const Depth, S: usize, qmat: []const [5]f64, width: usize, is_wide: bool, is_sampled: bool) f64 {
+-        const top = @min(width, d.set.cap);
++    fn evalWidthUtility(d: *const Depth, S: usize, qmat: []const [5]f64, width: u32, is_sampled: bool) f64 {
++        const eff_j: usize = if (d.set.emit_j > 0 and d.set.emit_j < width) d.set.emit_j else width;
++        const top = @min(eff_j, d.set.cap);
+         const host = if (d.set.joint == 2) d.set.host_ms else 0.0;
+-        const d_ms = d.costs.draftMs(S, is_wide);
+-        // Collect all marginal gains q_1..q_j across S slots and sort descending (exact greedy optimum per row count).
++        const d_ms = d.costs.draftMsForWidth(S, width);
++        const allow_skip = d.set.skip and (S == 1 or d.set.joint == 2);
+         var gains_buf: [80]f64 = undefined;
+         var ng: usize = 0;
++        var base_r: usize = S;
++        var exp_tok: f64 = @floatFromInt(S); // 1 base token per slot
+         for (0..S) |s| {
+             var surv: f64 = 1.0;
+             for (0..top) |j| {
+                 surv *= qmat[s][j];
+-                if (ng < gains_buf.len) {
++                if (!allow_skip and j == 0) {
++                    // Enforce per-slot least=1 when skip is off.
++                    exp_tok += surv;
++                    base_r += 1;
++                } else if (ng < gains_buf.len) {
+                     gains_buf[ng] = surv;
+                     ng += 1;
+                 }
+@@ -357,14 +429,10 @@ pub const Depth = struct {
+         std.mem.sort(f64, gains_buf[0..ng], {}, std.sort.desc(f64));
+         const max_r: usize = @intCast(@min(d.set.max_rows, 16));
+         var best_u: f64 = 0.0;
+-        var exp_tok: f64 = @floatFromInt(S); // 1 base token per slot
+-        const base_r = S;
+-        const min_m: usize = if (S == 1 and d.set.skip) 0 else @min(S, ng);
+         for (0..ng + 1) |m| {
+             if (m > 0) exp_tok += gains_buf[m - 1];
+             const total_r = base_r + m;
+             if (total_r > max_r) break;
+-            if (m < min_m) continue;
+             const v_ms = d.costs.verifyMsFor(S, @intCast(total_r), is_sampled);
+             const u = exp_tok / @max(d_ms + v_ms + host, 1e-6);
+             if (u > best_u) best_u = u;
+@@ -379,16 +447,21 @@ pub const Depth = struct {
+         var rows: u64 = 0;
+         var drafted = false;
+         var wide = false;
++        var draft_width: u32 = 0;
+         var sampled = false;
+         for (d.acc.items) |a| {
+             tokens += a.tokens;
+             rows += a.rows;
+             drafted = drafted or a.drafted;
+             wide = wide or a.draft_wide;
++            if (a.draft_width > draft_width) draft_width = a.draft_width;
+             sampled = sampled or a.sampled;
+         }
+         const n = d.acc.items.len;
+-        const round_ms = d.roundMsRegime(rows, n, drafted, wide, sampled);
++        const round_ms = if (draft_width > 0)
++            d.roundMsWidthRegime(rows, n, drafted, draft_width, sampled)
++        else
++            d.roundMsRegime(rows, n, drafted, wide, sampled);
+         if (drafted or d.set.adapt_bypass_streams == 0) {
+             d.agg[@min(n, costs_rows)].push(.{ .tokens = tokens, .ms = round_ms });
+         }
+@@ -603,7 +676,8 @@ pub const Depth = struct {
+             const st = try d.state(a.slot);
+             st.useWithMargin(a.conf[0..k], if (a.sampled) a.margin else &.{});
+             st.drafted = t > 0;
+-            st.draft_wide = (d.set.narrow_width == 0 or a.conf.len > d.set.narrow_width);
++            st.draft_width = if (d.last_round_width > 0) d.last_round_width else @intCast(@min(a.conf.len, 5));
++            st.draft_wide = (d.set.narrow_width == 0 or st.draft_width > d.set.narrow_width);
+             if (k < t) {
+                 const next_tok: ?u32 = if (k < a.tokens.len) a.tokens[k] else if (k == 0) a.first else null;
+                 if (next_tok) |tok| {
+@@ -664,7 +738,7 @@ pub const Depth = struct {
+         };
+         const st = try d.state(slot);
+         const got: f64 = @floatFromInt(tokens orelse keep);
+-        try d.acc.append(d.gpa, .{ .slot = slot, .tokens = got, .rows = rows, .drafted = st.drafted, .draft_wide = st.draft_wide, .sampled = st.sampled });
++        try d.acc.append(d.gpa, .{ .slot = slot, .tokens = got, .rows = rows, .drafted = st.drafted, .draft_wide = st.draft_wide, .draft_width = st.draft_width, .sampled = st.sampled });
+         if (st.drafted) {
+             const ul = @min(st.used_len, rows -| 1);
+             const used = st.used[0..ul];
+@@ -676,12 +750,14 @@ pub const Depth = struct {
+             st.first = null; // bypassed or undrafted round: no counterfactual observation
+         }
+         if (tokens != null) st.first = null; // tree rounds: keep counterfactual strictly on plain main chains
+-        var ms = d.costs.verifyMsFor(1, @intCast(rows), st.sampled) + (if (st.drafted) d.costs.draftMs(1, st.draft_wide) else 0.0);
++        const d_ms = if (!st.drafted) 0.0 else if (st.draft_width >= 1 and st.draft_width <= 5) d.costs.draftMsForWidth(1, st.draft_width) else d.costs.draftMs(1, st.draft_wide);
++        var ms = d.costs.verifyMsFor(1, @intCast(rows), st.sampled) + d_ms;
+         if (st.ms) |m| ms = m;
+         st.rounds.push(.{ .tokens = got, .ms = ms });
+         st.used_len = 0;
+         st.drafted = false;
+         st.draft_wide = false;
++        st.draft_width = 0;
+         st.ms = null;
+         st.rows = rows;
+         st.keep = keep;
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index e0ae40ce..b9815bfa 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -422,7 +422,7 @@ pub const Lanes = struct {
+             }
+         }
+         if (n_elig == 0) return;
+-        if (x.opts.depth.narrow_width > 0) {
++        if (x.opts.depth.narrow_width > 0 or x.opts.depth.w2_on or x.opts.depth.w1_on or x.opts.depth.force_w > 0) {
+             const block_u32: u32 = @intCast(x.opts.shape.block);
+             const max_wg: u32 = @max(1, 16 / block_u32);
+             const common_w = x.policy.depth.chooseDraftWidth(slot_ids[0..n_elig], sm_flags[0..n_elig], @intCast(x.opts.depth.narrow_width), block_u32, max_wg);
+@@ -571,7 +571,7 @@ pub const Lanes = struct {
+         }
+         const took = if (x.spec) |*sp| sp.take(asks[0..n], props) else false;
+         if (!took) {
+-            if (x.opts.depth.narrow_width > 0) {
++            if (x.opts.depth.narrow_width > 0 or x.opts.depth.w2_on or x.opts.depth.w1_on or x.opts.depth.force_w > 0) {
+                 var slot_ids: [16]u32 = undefined;
+                 var sm_flags: [16]bool = undefined;
+                 const nn = @min(n, 16);
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index c37db093..4e8b7f0d 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -94,7 +94,7 @@ pub const Dev = struct {
+         errdefer gpa.destroy(x);
+         const W: usize = comm.world();
+         const pk = rows_max * 2 * k * 4;
+-        const max = try @import("sys").environment.read(u32, "TF_DSV41_DRAFT_GRAPHS_MAX", 32);
++        const max = try @import("sys").environment.read(u32, "TF_DSV41_DRAFT_GRAPHS_MAX", 64);
+         const rescue_master = blk: {
+             const raw = std.c.getenv("TF_DSV41_MARKOV_RESCUE") orelse break :blk true;
+             const s = std.mem.span(raw);
+@@ -308,11 +308,12 @@ pub const Dev = struct {
+         };
+     }
+ 
+-    /// Graphed two-rank full-vocab keyed Markov-Gumbel chain inside ds_out (0048/0049).
+-    pub fn launchFull(x: *Dev, r: *run.Runner, logits_t: calls.Tensor, hid_t: calls.Tensor, rows: usize, width: usize, pos_off: usize, cfg_vocab: usize, cfg_mk_rank: usize) !void {
++    /// Graphed two-rank full-vocab keyed Markov-Gumbel chain inside ds_out (0048/0049/0052).
++    pub fn launchFull(x: *Dev, r: *run.Runner, logits_t: calls.Tensor, hid_t: calls.Tensor, rows: usize, width: usize, emit_j_in: usize, pos_off: usize, cfg_vocab: usize, cfg_mk_rank: usize) !void {
++        const emit_j: usize = if (emit_j_in > 0 and emit_j_in <= width) emit_j_in else width;
+         if (!x.full_logged and x.comm.rank() == 0) {
+             x.full_logged = true;
+-            std.log.scoped(.dsv41).info("draft full: first FULL{d} graphed two-rank full-vocab Markov-Gumbel pass (S={d}, pos_off={d})", .{ width, rows / width, pos_off });
++            std.log.scoped(.dsv41).info("draft full: first FULL W={d} J={d} graphed two-rank full-vocab Markov-Gumbel pass (S={d}, pos_off={d})", .{ width, emit_j, rows / width, pos_off });
+         }
+         const S: usize = rows / width;
+         if (S == 0 or S > 4 or rows != S * width or rows > 16) return error.Shape;
+@@ -333,7 +334,7 @@ pub const Dev = struct {
+         const prop = dspark.proposalCalibration();
+         // Best GB10 SM-saturation chunk size from standalone microbenchmark: 1024 at S=2, 2048 at S=1/3/4.
+         const chunk_sz: usize = if (S == 2) 1024 else 2048;
+-        for (0..width) |step_i| {
++        for (0..emit_j) |step_i| {
+             try ops.dsMarkovScoresFull(lg_ptr, V, V, x.vocab_lo, S, width, step_i, @intCast(cfg_vocab), s64, tok_ptr, mw1, mw2, @intCast(cfg_mk_rank), prop.alpha, prop.beta, anc.ptr);
+             try fns.dsGumbelTop2Local(r.stream, anc.ptr, V, chunk_sz, x.vocab_lo, S, width, step_i, s64 + 8 * @as(u64, pos_off), x.full_params.?.ptr, x.full_part.?.ptr, x.full_local.?.ptr);
+             // Each GumbelTop2 = 32 B = 4 f64 words (32-128 B/rank total -> fast RoCE mailbox).
+@@ -342,7 +343,7 @@ pub const Dev = struct {
+         }
+         if (x.conf) {
+             const cw = (r.weights.get("dspark.conf") orelse return error.NoWeight).ptr;
+-            try fns.dsConfFinalize(r.stream, hid_ptr, cw, mw1, s64, tok_ptr, x.hidden, cfg_mk_rank, S, width, cfg_vocab, conf_ptr);
++            try fns.dsConfFinalize(r.stream, hid_ptr, cw, mw1, s64, tok_ptr, x.hidden, cfg_mk_rank, S, width, emit_j, cfg_vocab, conf_ptr);
+         }
+         if (x.comm.rank() == 0) {
+             try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.full_host.?.bytes.ptr, out_base, 192, r.stream.handle), "cuMemcpyDtoHAsync");
+diff --git a/zig/src/families/deepseek_v41/dspark_rows.zig b/zig/src/families/deepseek_v41/dspark_rows.zig
+index b8f56187..18101ced 100644
+--- a/zig/src/families/deepseek_v41/dspark_rows.zig
++++ b/zig/src/families/deepseek_v41/dspark_rows.zig
+@@ -191,12 +191,13 @@ pub fn proposeOf(msg: []const i64, valid: []const u64, out: []Member) ![]Member
+ 
+ pub const FullSlotMsg = struct { seed: u64, temp: f64 };
+ 
+-pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize, width: u32, buf: []i64) ![]const i64 {
++pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize, width: u32, emit_j: u32, buf: []i64) ![]const i64 {
+     if (ms.len == 0 or ms.len != params.len or 4 + 5 * ms.len > buf.len) return error.BadPlan;
++    const ej: u32 = if (emit_j > 0 and emit_j <= width) emit_j else width;
+     buf[0] = op_propose_full;
+     buf[1] = @intCast(ms.len);
+     buf[2] = @intCast(at);
+-    buf[3] = @intCast(width);
++    buf[3] = @intCast((width & 0xFF) | ((ej & 0xFF) << 8));
+     for (ms, params, 0..) |m, p, i| {
+         buf[4 + 5 * i] = m.slot;
+         buf[5 + 5 * i] = m.anchor;
+@@ -207,19 +208,22 @@ pub fn proposeFullMsg(ms: []const Member, params: []const FullSlotMsg, at: usize
+     return buf[0 .. 4 + 5 * ms.len];
+ }
+ 
+-pub fn proposeFullOf(msg: []const i64, valid: []const u64, ms_out: []Member, params_out: []FullSlotMsg) !struct { ms: []Member, params: []FullSlotMsg, at: usize, width: u32 } {
++pub fn proposeFullOf(msg: []const i64, valid: []const u64, ms_out: []Member, params_out: []FullSlotMsg) !struct { ms: []Member, params: []FullSlotMsg, at: usize, width: u32, emit_j: u32 } {
+     if (msg.len < 4 or msg[0] != op_propose_full) return error.BadPlan;
+     const k: usize = @intCast(msg[1]);
+     if (k == 0 or k > ms_out.len or k > params_out.len or msg.len != 4 + 5 * k) return error.BadPlan;
+     const at: usize = @intCast(msg[2]);
+-    const width: u32 = @intCast(msg[3]);
++    const packed_wj: u32 = @intCast(msg[3]);
++    const width: u32 = packed_wj & 0xFF;
++    const ej_raw: u32 = (packed_wj >> 8) & 0xFF;
++    const emit_j: u32 = if (ej_raw > 0 and ej_raw <= width) ej_raw else width;
+     for (ms_out[0..k], params_out[0..k], 0..) |*m, *p, i| {
+         const slot: u32 = @intCast(msg[4 + 5 * i]);
+         if (slot >= valid.len) return error.BadPlan;
+         m.* = .{ .slot = slot, .anchor = @intCast(msg[5 + 5 * i]), .start = @intCast(msg[6 + 5 * i]), .valid = valid[slot] };
+         p.* = .{ .seed = @bitCast(msg[7 + 5 * i]), .temp = @bitCast(msg[8 + 5 * i]) };
+     }
+-    return .{ .ms = ms_out[0..k], .params = params_out[0..k], .at = at, .width = width };
++    return .{ .ms = ms_out[0..k], .params = params_out[0..k], .at = at, .width = width, .emit_j = emit_j };
+ }
+ 
+ /// Where an ingest's taps rows are: `src` (0 "w.taps", 1 the stash, -1 not on the device) and the row within it.
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index d0d2ab57..b5783ad9 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -33,10 +33,16 @@ pub const SlotPass = struct {
+     arena: std.heap.ArenaAllocator,
+     /// a pass's launches by its slot count - 1
+     programs: [][]const calls.Call,
+-    /// TF_DSV41_DSPARK_NARROW: optional adaptive narrow width (0: off) and its pass programs
++    /// TF_DSV41_DSPARK_NARROW / portfolio: optional width-indexed programs (W = 1..5) and per-width max group size
+     narrow: u32 = 0,
+     narrow_group: u32 = 0,
+     narrow_programs: [][]const calls.Call = &.{},
++    programs_by_w: [6]?[][]const calls.Call = @splat(null),
++    group_by_w: [6]u32 = @splat(0),
++    w2_on: bool = true,
++    w1_on: bool = false,
++    force_w: u32 = 0,
++    emit_j_cfg: u32 = 0,
+     /// per-slot causal adaptive width state (rank 0 selects width and syncs in op_arm / op_propose)
+     slot_wide: [16]bool = @splat(false),
+     slot_conf_tail: [16]f32 = @splat(0),
+@@ -70,8 +76,9 @@ pub const SlotPass = struct {
+     cur_at: usize = 0,
+     /// the group being issued: its slot count (its program)
+     cur_k: usize = 1,
+-    /// the group being issued: its active draft width (dspark_block or narrow)
++    /// the group being issued: its active draft width (dspark_block or narrow/portfolio) and FULL emission depth J
+     cur_width: u32 = 0,
++    cur_emit_j: u32 = 0,
+     cur_full: bool = false,
+     cur_pos_off: usize = 0,
+     draft_temp_scale: f64 = 1.0,
+@@ -108,11 +115,11 @@ pub const SlotPass = struct {
+ 
+     const Side = struct { stream: cuda.Stream, done: cuda.Event, mark: cuda.Event, rounds: u64 = 0, slots: u64 = 0, serial: u64 = 0 };
+ 
+-    pub const Begun = struct { n: usize, width: u32, groups: [16][2]usize, ng: usize, full: bool = false };
++    pub const Begun = struct { n: usize, width: u32, emit_j: u32 = 0, groups: [16][2]usize, ng: usize, full: bool = false };
+ 
+-    const Arm = struct { start: u64, n: u32, sampled: bool, width: u32, chosen: bool = false, s: ?fwd.Forward.SampleInfo = null };
++    const Arm = struct { start: u64, n: u32, sampled: bool, width: u32, emit_j: u32 = 0, chosen: bool = false, s: ?fwd.Forward.SampleInfo = null };
+     const FullSlotParam = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
+-    const Dl = struct { k: usize, width: u32, slots: [16]u32, full: bool = false, full_params: [4]FullSlotParam = @splat(.{}) };
++    const Dl = struct { k: usize, width: u32, emit_j: u32 = 0, slots: [16]u32, full: bool = false, full_params: [4]FullSlotParam = @splat(.{}) };
+     /// dscr / hscr layout (i64): ids [64], picks [64], segs [16][3], acc [16][3], mem [16][16][3]
+     pub const scr_ids = 0;
+     pub const scr_picks = 64;
+@@ -123,13 +130,15 @@ pub const SlotPass = struct {
+ 
+     /// The roles several-slot passes add to the forward's plan: stacked rings, each pass size's statics and rows.
+     pub fn plan(a: std.mem.Allocator, f: *const fwd.Forward, p: *buffers.Plan, nslots: u32, group: u32) !void {
+-        const n: i64 = f.cfg.dspark_block;
+-        const narrow = try narrowFromEnv(f.cfg.dspark_block);
+-        const eff_group = effectiveWideGroup(group, f.cfg.dspark_block, narrow);
+-        for (1..eff_group + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, n, @intCast(k), nslots));
+-        if (narrow > 0) {
+-            const ng = narrowGroup(nslots, narrow);
+-            for (1..ng + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(narrow), @intCast(k), nslots));
++        const block = f.cfg.dspark_block;
++        const pf = try portfolioFromEnv(block);
++        const eff_group = effectiveWideGroup(group, block, if (pf.any_narrow) @max(pf.narrow, 1) else 0);
++        for (1..eff_group + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(block), @intCast(k), nslots));
++        for (1..6) |w| {
++            const wu: u32 = @intCast(w);
++            if (!pf.widths[w] or wu == block) continue;
++            const wg = narrowGroup(nslots, wu);
++            for (1..wg + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(wu), @intCast(k), nslots));
+         }
+         // the overlapped ingests' own scratch, at a row window's most rows a slot
+         const ovl = try overlapFromEnv();
+@@ -153,17 +162,26 @@ pub const SlotPass = struct {
+             if (assembled) x.deinit() else gpa.destroy(x);
+         };
+         const n: usize = f.cfg.dspark_block;
+-        const narrow = try narrowFromEnv(f.cfg.dspark_block);
+-        const eff_group = effectiveWideGroup(group, f.cfg.dspark_block, narrow);
++        const pf = try portfolioFromEnv(f.cfg.dspark_block);
++        const narrow = pf.narrow;
++        const eff_group = effectiveWideGroup(group, f.cfg.dspark_block, if (pf.any_narrow) @max(narrow, 1) else 0);
+         const ng = narrowGroup(nslots, narrow);
+-        const R = @max(n * eff_group, @as(usize, narrow) * @as(usize, ng));
++        var R: usize = n * eff_group;
+         // the device round unpacks every group at its slots' offset, so the buffers cover every live slot's rows
+         const Rr = n * @max(eff_group, nslots);
+         const c: usize = f.comm.world() * one.k;
+         const lay_w = emit.Layout.of(eff_group, @intCast(n), f.cfg.window);
+-        const lay_n = if (narrow > 0) emit.Layout.of(ng, narrow, f.cfg.window) else lay_w;
+-        const max_len64: usize = @intCast(@max(lay_w.len64, lay_n.len64));
+-        const max_len32: usize = @intCast(@max(lay_w.len32, lay_n.len32));
++        var max_len64: usize = @intCast(lay_w.len64);
++        var max_len32: usize = @intCast(lay_w.len32);
++        for (1..6) |w| {
++            const wu: u32 = @intCast(w);
++            if (!pf.widths[w] or wu == f.cfg.dspark_block) continue;
++            const wg = narrowGroup(nslots, wu);
++            R = @max(R, w * @as(usize, wg));
++            const lay = emit.Layout.of(wg, wu, f.cfg.window);
++            max_len64 = @max(max_len64, @as(usize, @intCast(lay.len64)));
++            max_len32 = @max(max_len32, @as(usize, @intCast(lay.len32)));
++        }
+         const V: usize = (try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world())).len;
+         const valid = try gpa.alloc(u64, nslots);
+         errdefer if (!assembled) gpa.free(valid);
+@@ -195,7 +213,12 @@ pub const SlotPass = struct {
+             .group = eff_group,
+             .narrow = narrow,
+             .narrow_group = ng,
++            .w2_on = pf.w2_on,
++            .w1_on = pf.w1_on,
++            .force_w = pf.force_w,
++            .emit_j_cfg = pf.emit_j,
+             .cur_width = f.cfg.dspark_block,
++            .cur_emit_j = f.cfg.dspark_block,
+             .draft_temp_scale = dspark.draftTempScale() catch 1.0,
+             .draft_temp_adapt = dspark.draftTempAdapt() catch false,
+             .valid = valid,
+@@ -228,10 +251,22 @@ pub const SlotPass = struct {
+         const a = x.arena.allocator();
+         x.programs = try a.alloc([]const calls.Call, eff_group);
+         for (x.programs, 1..) |*pg, k| pg.* = try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(n), @intCast(k), nslots);
+-        if (narrow > 0) {
+-            x.narrow_programs = try a.alloc([]const calls.Call, ng);
+-            for (x.narrow_programs, 1..) |*pg, k| pg.* = try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(narrow), @intCast(k), nslots);
+-            std.log.scoped(.dsv41).info("slot drafts: adaptive two-width enabled (narrow={d} group={d}, wide={d} group={d})", .{ narrow, ng, n, eff_group });
++        if (n >= 1 and n < x.programs_by_w.len) {
++            x.programs_by_w[n] = x.programs;
++            x.group_by_w[n] = eff_group;
++        }
++        for (1..6) |w| {
++            const wu: u32 = @intCast(w);
++            if (!pf.widths[w] or wu == f.cfg.dspark_block) continue;
++            const wg = narrowGroup(nslots, wu);
++            const pgs = try a.alloc([]const calls.Call, wg);
++            for (pgs, 1..) |*pg, k| pg.* = try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(wu), @intCast(k), nslots);
++            x.programs_by_w[w] = pgs;
++            x.group_by_w[w] = wg;
++            if (wu == narrow) x.narrow_programs = pgs;
++        }
++        if (pf.any_narrow) {
++            std.log.scoped(.dsv41).info("slot drafts: width portfolio enabled (W1={} W2={} narrow={d} wide={d} force_w={d} emit_j={d})", .{ pf.widths[1], pf.widths[2], narrow, n, pf.force_w, pf.emit_j });
+         }
+         const mode = try dsd.modeFromEnv();
+         if (mode != .host) {
+@@ -411,8 +446,23 @@ pub const SlotPass = struct {
+         }
+     }
+ 
++    pub fn hasPortfolio(x: *const SlotPass) bool {
++        return x.narrow > 0 or x.w2_on or x.w1_on or x.force_w > 0;
++    }
++
++    pub fn hasWidth(x: *const SlotPass, width: u32) bool {
++        if (width == x.f.cfg.dspark_block) return true;
++        return width >= 1 and width < x.programs_by_w.len and x.programs_by_w[width] != null;
++    }
++
++    pub fn emitJForWidth(x: *const SlotPass, width: u32) u32 {
++        if (x.emit_j_cfg > 0 and x.emit_j_cfg < width) return x.emit_j_cfg;
++        return width;
++    }
++
+     pub fn activeGroup(x: *const SlotPass, width: u32) u32 {
+-        return if (x.narrow > 0 and width == x.narrow) x.narrow_group else x.group;
++        if (width >= 1 and width < x.group_by_w.len and x.group_by_w[width] > 0) return x.group_by_w[width];
++        return x.group;
+     }
+ 
+     pub fn noteVerify(x: *SlotPass, slot: u32, verify_rows: u32) void {
+@@ -436,21 +486,28 @@ pub const SlotPass = struct {
+ 
+     pub fn widthOfSlot(x: *const SlotPass, slot: u32) u32 {
+         const block = x.f.cfg.dspark_block;
+-        if (x.calib_width_override) |w| return w;
+-        if (x.narrow == 0) return block;
+-        if (x.round_width > 0) return if (x.round_width == x.narrow) x.narrow else block;
+-        return if (slot < 16 and x.slot_wide[slot]) block else x.narrow;
++        if (x.calib_width_override) |w| return if (x.hasWidth(w)) w else block;
++        if (x.force_w > 0 and x.hasWidth(x.force_w)) return x.force_w;
++        if (!x.hasPortfolio()) return block;
++        if (x.round_width > 0 and x.hasWidth(x.round_width)) return x.round_width;
++        if (x.narrow > 0) return if (slot < 16 and x.slot_wide[slot]) block else x.narrow;
++        return block;
+     }
+ 
+     pub fn chooseWidthSlots(x: *const SlotPass, slots: []const u32) u32 {
+         const block = x.f.cfg.dspark_block;
+-        if (x.calib_width_override) |w| return w;
+-        if (x.narrow == 0) return block;
+-        if (slots.len > x.group) return x.narrow;
+-        if (x.round_width > 0) return if (x.round_width == x.narrow) x.narrow else block;
++        if (x.calib_width_override) |w| return if (x.hasWidth(w)) w else block;
++        if (x.force_w > 0 and x.hasWidth(x.force_w) and slots.len <= x.activeGroup(x.force_w)) return x.force_w;
++        if (!x.hasPortfolio()) return block;
++        if (x.round_width > 0 and x.hasWidth(x.round_width) and slots.len <= x.activeGroup(x.round_width)) return x.round_width;
++        if (slots.len > x.group) {
++            if (x.narrow > 0 and x.hasWidth(x.narrow)) return x.narrow;
++            if (x.hasWidth(2)) return 2;
++            if (x.hasWidth(1)) return 1;
++        }
+         var w = block;
+         for (slots) |sl| w = @min(w, x.widthOfSlot(sl));
+-        return w;
++        return if (x.hasWidth(w)) w else block;
+     }
+ 
+     pub const ingest = slots_ingest.ingest;
+@@ -562,12 +619,13 @@ pub const SlotPass = struct {
+                 try x.doIngest(@intCast(msg[1]), @intCast(msg[2]), .{ .src = msg[3], .skip = msg[4] }, @intCast(msg[5]));
+             },
+             gpu.GpuPass.op_arm => {
+-                // [op, slot, start, rows, sampled(, width)]: this pass's arm; [op, start, rows, sampled]: the one-slot pass's
+-                if (msg.len == 5 or msg.len == 6) {
++                // [op, slot, start, rows, sampled(, width(, emit_j))]: this pass's arm; [op, start, rows, sampled]: one-slot pass
++                if (msg.len == 5 or msg.len == 6 or msg.len == 7) {
+                     const sl: usize = @intCast(msg[1]);
+                     if (sl >= x.nslots) return error.BadPlan;
+-                    const w: u32 = if (msg.len == 6) @intCast(msg[5]) else x.f.cfg.dspark_block;
+-                    x.armed[sl] = .{ .start = @intCast(msg[2]), .n = @intCast(msg[3]), .sampled = msg[4] != 0, .width = w };
++                    const w: u32 = if (msg.len >= 6) @intCast(msg[5]) else x.f.cfg.dspark_block;
++                    const ej: u32 = if (msg.len >= 7) @intCast(msg[6]) else x.emitJForWidth(w);
++                    x.armed[sl] = .{ .start = @intCast(msg[2]), .n = @intCast(msg[3]), .sampled = msg[4] != 0, .width = w, .emit_j = ej };
+                     return;
+                 }
+                 const e = x.prev_ext orelse return error.BadPlan;
+@@ -577,7 +635,7 @@ pub const SlotPass = struct {
+                 var ms: [16]rows.Member = undefined;
+                 if (x.devOn()) {
+                     // the leader's group, run alike at its row of the round: same graph keys and order on every rank
+-                    const has_w = x.narrow > 0;
++                    const has_w = x.hasPortfolio();
+                     const tail: usize = if (has_w) 2 else 1;
+                     if (msg.len < 2 + tail) return error.BadPlan;
+                     const at: usize = @intCast(msg[msg.len - tail]);
+@@ -601,7 +659,7 @@ pub const SlotPass = struct {
+                 const got = try rows.proposeFullOf(msg, x.valid, &ms, &fms);
+                 var fp: [4]FullSlotParam = undefined;
+                 for (got.params, 0..) |p, i| fp[i] = .{ .seed = p.seed, .temp = p.temp, .sampled = 1 };
+-                try x.devGroupFull(got.ms, fp[0..got.ms.len], got.at, got.width);
++                try x.devGroupFull(got.ms, fp[0..got.ms.len], got.at, got.width, got.emit_j);
+                 try x.dev.?.settle();
+                 return;
+             },
+@@ -624,6 +682,47 @@ pub fn narrowFromEnv(block: u32) !u32 {
+     return if (v >= 1 and v < block) v else 0;
+ }
+ 
++pub const Portfolio = struct {
++    narrow: u32 = 0,
++    w2_on: bool = true,
++    w1_on: bool = false,
++    force_w: u32 = 0,
++    emit_j: u32 = 0,
++    widths: [6]bool = @splat(false),
++    any_narrow: bool = false,
++};
++
++pub fn portfolioFromEnv(block: u32) !Portfolio {
++    const env = @import("sys").environment;
++    var pf: Portfolio = .{
++        .narrow = try narrowFromEnv(block),
++        .w2_on = env.read(bool, "TF_DSV41_DSPARK_W2", true) catch true,
++        .w1_on = env.read(bool, "TF_DSV41_DSPARK_W1", false) catch false,
++        .force_w = env.read(u32, "TF_DSV41_DSPARK_FORCE_W", 0) catch 0,
++        .emit_j = env.read(u32, "TF_DSV41_DSPARK_EMIT_J", 0) catch 0,
++    };
++    if (block >= 1 and block < pf.widths.len) pf.widths[block] = true;
++    if (pf.narrow >= 1 and pf.narrow < @min(block, 6)) {
++        pf.widths[pf.narrow] = true;
++        pf.any_narrow = true;
++    }
++    if (pf.w2_on and block >= 3) {
++        pf.widths[2] = true;
++        pf.any_narrow = true;
++    }
++    if (pf.w1_on and block >= 2) {
++        pf.widths[1] = true;
++        pf.any_narrow = true;
++    }
++    if (pf.force_w >= 1 and pf.force_w <= @min(block, 5)) {
++        pf.widths[pf.force_w] = true;
++        if (pf.force_w < block) pf.any_narrow = true;
++    } else {
++        pf.force_w = 0;
++    }
++    return pf;
++}
++
+ /// Group size for narrow width: keeps narrow * group <= 16 (narrow CUDA kernel path) and <= nslots.
+ pub fn narrowGroup(nslots: u32, narrow: u32) u32 {
+     if (narrow == 0) return 0;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index b91a7fcb..6cd72c44 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -31,7 +31,7 @@ pub fn devReady(x: *const SlotPass) bool {
+     return d.on() and d.stats.passes >= dsd.check_passes;
+ }
+ 
+-/// Pass.arm (rank 0): the slot's coming row window; followers get op 43 [op, slot, start, rows, sampled, width] first.
++/// Pass.arm (rank 0): the slot's coming row window; followers get op 43 [op, slot, start, rows, sampled, width, emit_j] first.
+ pub fn arm(p: *anyopaque, slot: u32, start: u64, n_rows: u32, sampled: bool) void {
+     const x = self(p);
+     if (x.dl != null) x.dropDevice();
+@@ -39,8 +39,9 @@ pub fn arm(p: *anyopaque, slot: u32, start: u64, n_rows: u32, sampled: bool) voi
+     if (sampled and x.f.after_sample == null) return;
+     x.noteVerify(slot, n_rows);
+     const w = x.widthOfSlot(slot);
+-    if (x.narrow > 0) {
+-        x.sendOp(&.{ gpu.GpuPass.op_arm, slot, @intCast(start), n_rows, @intFromBool(sampled), w }) catch |e| {
++    const ej = x.emitJForWidth(w);
++    if (x.hasPortfolio()) {
++        x.sendOp(&.{ gpu.GpuPass.op_arm, slot, @intCast(start), n_rows, @intFromBool(sampled), w, ej }) catch |e| {
+             std.log.err("slot drafts: the arm did not reach the followers ({t})", .{e});
+             return;
+         };
+@@ -50,7 +51,7 @@ pub fn arm(p: *anyopaque, slot: u32, start: u64, n_rows: u32, sampled: bool) voi
+             return;
+         };
+     }
+-    x.armed[slot] = .{ .start = start, .n = n_rows, .sampled = sampled, .width = w };
++    x.armed[slot] = .{ .start = start, .n = n_rows, .sampled = sampled, .width = w, .emit_j = ej };
+ }
+ 
+ pub fn dropDevice(x: *SlotPass) void {
+@@ -109,12 +110,30 @@ pub fn tryLaunch(x: *SlotPass) !void {
+     const f = x.f;
+     const r = f.runner;
+     var n: u32 = f.cfg.dspark_block;
+-    if (x.narrow > 0) {
+-        if (k > x.group) {
+-            n = x.narrow;
+-        } else {
+-            for (slots[0..k]) |sl| n = @min(n, x.armed[sl].?.width);
++    var ej: u32 = n;
++    if (x.hasPortfolio()) {
++        n = x.armed[slots[0]].?.width;
++        ej = x.armed[slots[0]].?.emit_j;
++        for (slots[1..k]) |sl| {
++            const aw = x.armed[sl].?.width;
++            if (aw < n) {
++                n = aw;
++                ej = x.armed[sl].?.emit_j;
++            }
++        }
++        if (!x.hasWidth(n) or k > x.activeGroup(n)) {
++            if (x.narrow > 0 and x.hasWidth(x.narrow) and k <= x.activeGroup(x.narrow)) {
++                n = x.narrow;
++            } else if (x.hasWidth(2) and k <= x.activeGroup(2)) {
++                n = 2;
++            } else if (x.hasWidth(1) and k <= x.activeGroup(1)) {
++                n = 1;
++            } else {
++                n = f.cfg.dspark_block;
++            }
++            ej = x.emitJForWidth(n);
+         }
++        if (ej == 0 or ej > n) ej = n;
+     }
+     const grp = x.activeGroup(n);
+     var gs0: [16][2]usize = undefined;
+@@ -141,12 +160,13 @@ pub fn tryLaunch(x: *SlotPass) !void {
+             };
+         }
+     }
++    const eff_ej: u32 = if (use_full) ej else n;
+     const alg: u8 = if (use_full) 1 else 0;
+     if (x.capture_first and d.active == .graphs) {
+-        // TF_DSV41_DRAFT_CAPTURE: a group whose pass is not currently cached in graphs mode runs regular path once.
++        // TF_DSV41_DRAFT_CAPTURE: rely only on symmetric `wasSeen` (never local cache eviction) so ranks never desync.
+         for (gs0[0..ng0]) |g| {
+-            const k_key = passKey(alg, n, g[1] - g[0], g[0] * n);
+-            if (!x.wasSeen(k_key) or !d.cache.has(k_key)) {
++            const k_key = passKey(alg, n, eff_ej, g[1] - g[0], g[0] * n);
++            if (!x.wasSeen(k_key)) {
+                 x.armed = @splat(null);
+                 x.declined += 1;
+                 return;
+@@ -214,17 +234,18 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         x.cur_at = at;
+         x.cur_k = gk;
+         x.cur_width = n;
++        x.cur_emit_j = eff_ej;
+         x.cur_full = use_full;
+         x.cur_pos_off = @intCast(lay.positions);
+         r.glue = .{ .ctx = x, .run = glueFn };
+         const extra = [_]u64{ if (x.send) |sb| sb.ptr else 0, if (x.send) |sb| sb.len else 0 };
+         if (use_full) d.stats.full_passes += 1;
+-        try d.issueReplay(passKey(alg, n, gk, at), dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
++        try d.issueReplay(passKey(alg, n, eff_ej, gk, at), dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
+         try d.settle(); // counted here on every rank (rank 0's collect does not count it again)
+     }
+     try d.mark();
+     if (x.f.comm.rank() == 0 or x.f.link == null) {
+-        x.dl = .{ .k = k, .width = n, .slots = undefined, .full = use_full, .full_params = fparams };
++        x.dl = .{ .k = k, .width = n, .emit_j = eff_ej, .slots = undefined, .full = use_full, .full_params = fparams };
+         @memcpy(x.dl.?.slots[0..k], slots[0..k]);
+     }
+ }
+@@ -277,7 +298,7 @@ pub fn takeDevice(x: *SlotPass, asks: []const iface.Ask) !bool {
+         x.dstats.device_dropped += 1;
+         return false;
+     }
+-    var bg: Begun = .{ .n = asks.len, .width = dl.width, .groups = undefined, .ng = 0, .full = dl.full };
++    var bg: Begun = .{ .n = asks.len, .width = dl.width, .emit_j = dl.emit_j, .groups = undefined, .ng = 0, .full = dl.full };
+     bg.ng = rows.groups(asks.len, x.activeGroup(dl.width), &bg.groups);
+     x.begun = bg;
+     x.begun_dev = true;
+@@ -316,8 +337,9 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+     var sls: [16]u32 = undefined;
+     for (x.order[0..asks.len], 0..) |i, j| sls[j] = asks[i].slot;
+     const width: u32 = if (d.stats.passes < dsd.check_passes) x.f.cfg.dspark_block else x.chooseWidthSlots(sls[0..asks.len]);
++    const emit_j: u32 = x.emitJForWidth(width);
+     const grp = x.activeGroup(width);
+-    var b: Begun = .{ .n = asks.len, .width = width, .groups = undefined, .ng = 0 };
++    var b: Begun = .{ .n = asks.len, .width = width, .emit_j = emit_j, .groups = undefined, .ng = 0 };
+     b.ng = rows.groups(asks.len, grp, &b.groups);
+     const n: usize = width;
+     const FullSlotParam = @import("dsv41_kernels").sampling.Functions.FullSlotParam;
+@@ -337,6 +359,7 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+         }
+     }
+     b.full = use_full;
++    if (!use_full) b.emit_j = width;
+     if (use_full) {
+         var ms: [4]rows.Member = undefined;
+         for (x.order[0..asks.len], ms[0..asks.len]) |i, *m| {
+@@ -345,8 +368,8 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+             m.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .valid = x.valid[a.slot] };
+         }
+         var buf: [4 + 5 * 4]i64 = undefined;
+-        try x.sendOp(try rows.proposeFullMsg(ms[0..asks.len], fmsg[0..asks.len], 0, width, &buf));
+-        try x.devGroupFull(ms[0..asks.len], fp[0..asks.len], 0, width);
++        try x.sendOp(try rows.proposeFullMsg(ms[0..asks.len], fmsg[0..asks.len], 0, width, emit_j, &buf));
++        try x.devGroupFull(ms[0..asks.len], fp[0..asks.len], 0, width, emit_j);
+         try d.settle();
+         try d.mark();
+         x.begun = b;
+@@ -360,11 +383,11 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+             if (a.slot >= x.nslots) return error.Slots;
+             m.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .valid = x.valid[a.slot] };
+         }
+-        // the device path's op carries the group's first row of the round (and active width when adaptive), last
++        // the device path's op carries the group's first row of the round (and active width when portfolio active), last
+         var buf: [4 + 3 * 16]i64 = undefined;
+         const msg = try rows.proposeMsg(ms[0..idx.len], buf[0 .. 2 + 3 * 16]);
+         buf[msg.len] = @intCast(g[0] * n);
+-        if (x.narrow > 0) {
++        if (x.hasPortfolio()) {
+             buf[msg.len + 1] = @intCast(width);
+             try x.sendOp(buf[0 .. msg.len + 2]);
+         } else {
+@@ -417,21 +440,22 @@ pub fn devFinishRound(x: *SlotPass, asks: []const iface.Ask, out: []iface.Propos
+     const D: usize = x.f.cfg.hidden;
+     if (b.full) {
+         const res = d.fullResults();
++        const ej: usize = if (b.emit_j > 0 and b.emit_j <= n) b.emit_j else n;
+         for (x.order[0..b.n], 0..) |i, j| {
+             const a = asks[i];
+             const o = out[i];
+             if (o.drafts.len != B or o.conf.len != B) return error.CandidateWidth;
+-            for (o.drafts[0..n], res.draft[j * n ..][0..n]) |*t, v| t.* = @intCast(v);
+-            if (x.one.conf != null) @memcpy(o.conf[0..n], res.conf[j * n ..][0..n]) else @memset(o.conf[0..n], 0.5);
+-            x.recordConf(a.slot, @intCast(n), o.conf[0..n]);
+-            if (n < B) {
+-                @memset(o.drafts[n..B], o.drafts[n - 1]);
+-                @memset(o.conf[n..B], 0.0);
++            for (o.drafts[0..ej], res.draft[j * n ..][0..ej]) |*t, v| t.* = @intCast(v);
++            if (x.one.conf != null) @memcpy(o.conf[0..ej], res.conf[j * n ..][0..ej]) else @memset(o.conf[0..ej], 0.5);
++            x.recordConf(a.slot, @intCast(ej), o.conf[0..ej]);
++            if (ej < B) {
++                @memset(o.drafts[ej..B], o.drafts[ej - 1]);
++                @memset(o.conf[ej..B], 0.0);
+             }
+             if (o.margin) |mg| {
+                 if (mg.len == B) {
+-                    @memcpy(mg[0..n], res.margin[j * n ..][0..n]);
+-                    if (n < B) @memset(mg[n..B], -1.0);
++                    @memcpy(mg[0..ej], res.margin[j * n ..][0..ej]);
++                    if (ej < B) @memset(mg[ej..B], -1.0);
+                 } else @memset(mg, -1.0);
+             }
+             if (o.emc) |em| @memset(em, .{});
+@@ -578,21 +602,23 @@ pub fn devGroup(x: *SlotPass, ms: []const rows.Member, at: usize, width: u32) !v
+     x.stats.slots += ms.len;
+     x.cur_at = at;
+     x.cur_width = n;
++    x.cur_emit_j = n;
+     x.cur_full = false;
+     x.cur_pos_off = @intCast(lay.positions);
+     r.glue = .{ .ctx = x, .run = glueFn };
+     const extra = [_]u64{ if (x.send) |b| b.ptr else 0, if (x.send) |b| b.len else 0 };
+     x.cur_k = ms.len;
+-    const key = passKey(0, n, ms.len, at);
++    const key = passKey(0, n, n, ms.len, at);
+     try d.issue(key, dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
+     if (x.capture_first and d.active == .graphs and d.cache.has(key)) x.markSeen(key);
+ }
+ 
+-/// One FULL3/FULL5 group on the device: statics + FullSlotParam staged, full-vocab chain graphed inside ds_out.
+-pub fn devGroupFull(x: *SlotPass, ms: []const rows.Member, fparams: []const @import("dsv41_kernels").sampling.Functions.FullSlotParam, at: usize, width: u32) !void {
++/// One FULL group on the device: statics + FullSlotParam staged, full-vocab chain graphed inside ds_out.
++pub fn devGroupFull(x: *SlotPass, ms: []const rows.Member, fparams: []const @import("dsv41_kernels").sampling.Functions.FullSlotParam, at: usize, width: u32, emit_j: u32) !void {
+     const d = x.dev.?;
+     const f = x.f;
+     const n: u32 = width;
++    const ej: u32 = if (emit_j > 0 and emit_j <= n) emit_j else n;
+     const lay = emit.Layout.of(@intCast(ms.len), n, f.cfg.window);
+     const sv = try d.statics(at / @as(usize, n), @intCast(lay.len64), @intCast(lay.len32));
+     rows.stage(lay, n, f.cfg.window, @intCast(emit.ringRows(f.cfg)), x.one.shape.noise, ms, sv[0], sv[1]);
+@@ -604,20 +630,21 @@ pub fn devGroupFull(x: *SlotPass, ms: []const rows.Member, fparams: []const @imp
+     x.stats.slots += ms.len;
+     x.cur_at = at;
+     x.cur_width = n;
++    x.cur_emit_j = ej;
+     x.cur_full = true;
+     x.cur_pos_off = @intCast(lay.positions);
+     r.glue = .{ .ctx = x, .run = glueFn };
+     const extra = [_]u64{ if (x.send) |b| b.ptr else 0, if (x.send) |b| b.len else 0 };
+     x.cur_k = ms.len;
+-    const key = passKey(1, n, ms.len, at);
++    const key = passKey(1, n, ej, ms.len, at);
+     d.stats.full_passes += 1;
+     try d.issue(key, dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
+     if (x.capture_first and d.active == .graphs and d.cache.has(key)) x.markSeen(key);
+ }
+ 
+-/// A pass's graph key: algorithm tag (0=legacy, 1=FULL), active width, slot count, and first row in the round.
+-pub fn passKey(alg: u8, width: u32, k: usize, at: usize) u32 {
+-    return @intCast((@as(u32, alg & 0xF) << 28) | ((width & 0xFF) << 20) | ((@as(u32, @intCast(k)) & 0xFF) << 12) | (@as(u32, @intCast(at)) & 0xFFF));
++/// A pass's graph key: alg:4 | width:4 | emit_j:4 | k:8 | at:12.
++pub fn passKey(alg: u8, width: u32, emit_j: u32, k: usize, at: usize) u32 {
++    return @intCast((@as(u32, alg & 0xF) << 28) | ((width & 0xF) << 24) | ((emit_j & 0xF) << 20) | ((@as(u32, @intCast(k)) & 0xFF) << 12) | (@as(u32, @intCast(at)) & 0xFFF));
+ }
+ 
+ pub fn wasSeen(x: *const SlotPass, key: u32) bool {
+@@ -633,7 +660,10 @@ pub fn markSeen(x: *SlotPass, key: u32) void {
+ pub fn groupBody(ctx: *anyopaque, stream: cuda.Stream) anyerror!void {
+     const x: *SlotPass = @ptrCast(@alignCast(ctx));
+     _ = stream;
+-    const pg = if (x.narrow > 0 and x.cur_width == x.narrow) x.narrow_programs[x.cur_k - 1] else x.programs[x.cur_k - 1];
++    const pg = if (x.cur_width < x.programs_by_w.len and x.programs_by_w[x.cur_width] != null)
++        x.programs_by_w[x.cur_width].?[x.cur_k - 1]
++    else
++        x.programs[x.cur_k - 1];
+     try x.f.runner.window(pg);
+ }
+ 
+@@ -687,7 +717,7 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+             x.last_logits = try r.tensorAddr(c.args[0].arg.t);
+             x.last_v = @intCast(c.args[0].arg.t.shape[1]);
+             if (x.cur_full) {
+-                return dv.launchFull(r, c.args[0].arg.t, c.args[1].arg.t, @intCast(c.args[0].arg.t.shape[0]), x.cur_width, x.cur_pos_off, x.f.cfg.vocab, x.f.cfg.dspark_markov_rank);
++                return dv.launchFull(r, c.args[0].arg.t, c.args[1].arg.t, @intCast(c.args[0].arg.t.shape[0]), x.cur_width, x.cur_emit_j, x.cur_pos_off, x.f.cfg.vocab, x.f.cfg.dspark_markov_rank);
+             }
+             return dv.launchWidth(r, c.args[0].arg.t, c.args[1].arg.t, @intCast(c.args[0].arg.t.shape[0]), x.cur_at, x.cur_width, x.f.cfg.vocab, x.f.cfg.dspark_markov_rank);
+         };
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 058ae839..a758cdab 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -692,8 +692,9 @@ pub const Functions = struct {
+         try cuda.launch.launch(fc.top2_merge, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
+-    pub fn dsConfFinalize(f: *const Functions, s: cuda.Stream, hid: u64, cw: u64, w1: u64, row_ids: u64, out_tok: u64, D: usize, R_mk: usize, S: usize, width: usize, vocab: usize, out_conf: u64) !void {
++    pub fn dsConfFinalize(f: *const Functions, s: cuda.Stream, hid: u64, cw: u64, w1: u64, row_ids: u64, out_tok: u64, D: usize, R_mk: usize, S: usize, width: usize, emit_j: usize, vocab: usize, out_conf: u64) !void {
+         const fc = f.full_chain orelse return error.NoFullChain;
++        const ej: usize = if (emit_j > 0 and emit_j <= width) emit_j else width;
+         var args: cuda.Args = .{};
+         args.add(hid);
+         args.add(cw);
+@@ -704,9 +705,10 @@ pub const Functions = struct {
+         args.add(@as(c_int, @intCast(R_mk)));
+         args.add(@as(c_int, @intCast(S)));
+         args.add(@as(c_int, @intCast(width)));
++        args.add(@as(c_int, @intCast(ej)));
+         args.add(@as(c_int, @intCast(vocab)));
+         args.add(out_conf);
+-        try cuda.launch.launch(fc.conf_finalize, .{ .grid = .{ .x = @intCast(S * width), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++        try cuda.launch.launch(fc.conf_finalize, .{ .grid = .{ .x = @intCast(S * ej), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
+     /// Bytes of device scratch `statsSplit` needs for `rows` rows of C columns.
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 6ae3f68e..4e8cf98b 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -199,7 +199,7 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v10-p0050\x00");
++        h.update("dsv41-calib-v11-p0052\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+@@ -252,6 +252,10 @@ pub const Served = struct {
+             "TF_DSV41_L2PF_F2",
+             "TF_DSV41_DSPARK_WIDTH",
+             "TF_DSV41_DSPARK_NARROW",
++            "TF_DSV41_DSPARK_W2",
++            "TF_DSV41_DSPARK_W1",
++            "TF_DSV41_DSPARK_FORCE_W",
++            "TF_DSV41_DSPARK_EMIT_J",
+             "TF_DSV41_ATTN_PO_DISCARD",
+             "TF_DSV41_ATTN_SWA_DIRECT",
+             "TF_DSV41_ATTN_FUSE_WOA",
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index a862dd47..c74925e6 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -40,6 +40,10 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DRAFT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "0 (use target top_p) or draft proposal nucleus in (0, 1]" },
+     .{ .name = "TF_DSV41_DSPARK_WIDTH", .scope = .dsv41, .kind = .u32, .min = 0, .max = 15, .forms = "0 (checkpoint default) or DSpark block width 1..dspark_block" },
+     .{ .name = "TF_DSV41_DSPARK_NARROW", .scope = .dsv41, .kind = .u32, .min = 0, .max = 15, .forms = "0 (off) or adaptive narrow DSpark width 1..dspark_block-1" },
++    .{ .name = "TF_DSV41_DSPARK_W2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (include W=2 FULL2 in S>=2 DSpark width portfolio; default 1)" },
++    .{ .name = "TF_DSV41_DSPARK_W1", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (include W=1 FULL1 challenger in S>=3 DSpark width portfolio; default 0)" },
++    .{ .name = "TF_DSV41_DSPARK_FORCE_W", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0 (auto) or forced DSpark width 1..5 for controlled ablations" },
++    .{ .name = "TF_DSV41_DSPARK_EMIT_J", .scope = .dsv41, .kind = .u32, .min = 0, .max = 5, .forms = "0 (J==W) or decoupled FULL Markov emission depth 1..W" },
+     .{ .name = "TF_DSV41_PF_DENSE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_DRAFT_CHAIN_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+-- 
+2.43.0
+

@@ -1,0 +1,393 @@
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index facf1d4f..7c1cb937 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -114,16 +114,24 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+         x.* = @intCast((try f.calibMark()) - t0);
+         for (run.segments()) |s| try gt.dropWindow(s.slot);
+     }
++    // Gather the main sweep samples BEFORE running additional D[S, W] marks so follower mark counts stay paired.
++    const w: usize = f.comm.world();
++    const all = try gpa.alloc(i64, samples.len * w);
++    defer gpa.free(all);
++    try f.calibGather(samples, all);
++    // Direct graphed D[S, W] calibration while slots 0..plan.n are still prefilled with live draft KV rings.
++    var draft_narrow: [costs_mod.max_draft_slots]f64 = @splat(0.0);
++    var draft_wide: [costs_mod.max_draft_slots]f64 = @splat(0.0);
++    var have_dsw = false;
++    if (m.slot_pass) |sp| if (pass) |pp| if (sp.devOn()) {
++        try measureDraftMatrix(gpa, f, sp, pp, &lens, ids, plan.n, shape.block, &draft_narrow, &draft_wide);
++        have_dsw = true;
++    };
+     for (0..plan.n) |i| {
+         const slot: u32 = @intCast(i);
+         tgt.release(slot);
+         if (pass) |p| p.reset(slot);
+     }
+-    // every rank's samples; each entry the slower rank's
+-    const w: usize = f.comm.world();
+-    const all = try gpa.alloc(i64, samples.len * w);
+-    defer gpa.free(all);
+-    try f.calibGather(samples, all);
+     var arena = std.heap.ArenaAllocator.init(gpa);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -139,10 +147,117 @@ pub fn measure(gpa: Allocator, m: *model.Model, ids: []const u32, how: cm.Method
+         r.* = v;
+     }
+     var out: Measured = .{ .costs = try plan.build(gpa, ranks), .rows = rows, .n = plan.n, .runs = plan.runs.items.len };
++    if (have_dsw) {
++        out.costs.draft_narrow = draft_narrow;
++        out.costs.draft_wide = draft_wide;
++        if (draft_narrow[0] > 0.0) {
++            out.costs.draft = draft_narrow[0];
++        } else if (draft_wide[0] > 0.0) {
++            out.costs.draft = draft_wide[0];
++        }
++    }
+     @memcpy(out.kept[0..rows], ranks[0][1 .. rows + 1]);
+     return out;
+ }
+ 
++/// Measures actual CUDA-graphed DSpark pass latency D[S, W] across reachable (S, W) shapes after check passes finish.
++fn measureDraftMatrix(
++    gpa: Allocator,
++    f: *@import("forward.zig").Forward,
++    sp: anytype,
++    pp: iface.Pass,
++    lens: *const [4]usize,
++    ids: []const u32,
++    nslots: u32,
++    block: u32,
++    draft_narrow: *[costs_mod.max_draft_slots]f64,
++    draft_wide: *[costs_mod.max_draft_slots]f64,
++) !void {
++    const dsd = @import("dspark_dev.zig");
++    var dbuf: [4][cm.max_rows]u32 = undefined;
++    var cbuf: [4][cm.max_rows]f32 = undefined;
++    var asks: [4]iface.Ask = undefined;
++    var props: [4]iface.Proposal = undefined;
++    for (0..@min(nslots, 4)) |i| {
++        const p0: u64 = lens[i] - 1;
++        asks[i] = .{ .slot = @intCast(i), .anchor = ids[lens[i] - 1], .start = p0, .params = dspark.Params.of(null, p0) };
++        props[i] = .{ .drafts = dbuf[i][0..block], .conf = cbuf[i][0..block] };
++    }
++    // Finish the initial device-check & chain-check passes so CUDA pass graphs are active and DtoH checks are off.
++    const d = sp.dev.?;
++    var guard: usize = 0;
++    while (guard < 16 and (!sp.devReady() or (d.chain != null and d.chain.?.stats.rounds <= dsd.Chain.check_rounds))) : (guard += 1) {
++        try pp.propose(asks[0..1], props[0..1]);
++    }
++    const Shape = struct { s: u32, wide: bool };
++    var shapes: [8]Shape = undefined;
++    var nshapes: usize = 0;
++    const max_s: u32 = @min(nslots, costs_mod.max_draft_slots);
++    if (sp.narrow > 0) {
++        const sn_max: u32 = @min(max_s, sp.narrow_group);
++        for (1..sn_max + 1) |s| {
++            shapes[nshapes] = .{ .s = @intCast(s), .wide = false };
++            nshapes += 1;
++        }
++        const sw_max: u32 = @min(max_s, sp.group);
++        for (1..sw_max + 1) |s| {
++            shapes[nshapes] = .{ .s = @intCast(s), .wide = true };
++            nshapes += 1;
++        }
++    } else {
++        const sw_max: u32 = @min(max_s, sp.group);
++        for (1..sw_max + 1) |s| {
++            shapes[nshapes] = .{ .s = @intCast(s), .wide = true };
++            nshapes += 1;
++        }
++    }
++    if (nshapes == 0) return;
++    const reps: usize = 5;
++    const warm: usize = 2;
++    const total = nshapes * reps;
++    const mine = try gpa.alloc(i64, total);
++    defer gpa.free(mine);
++    const w: usize = f.comm.world();
++    const all = try gpa.alloc(i64, total * w);
++    defer gpa.free(all);
++
++    var idx: usize = 0;
++    for (shapes[0..nshapes]) |sh| {
++        for (0..sh.s) |i| sp.slot_wide[i] = sh.wide;
++        for (0..warm) |_| try pp.propose(asks[0..sh.s], props[0..sh.s]);
++        for (0..reps) |_| {
++            const t0 = try f.calibMark();
++            try pp.propose(asks[0..sh.s], props[0..sh.s]);
++            mine[idx] = @intCast((try f.calibMark()) - t0);
++            idx += 1;
++        }
++    }
++    sp.slot_wide = @splat(false);
++    try f.calibGather(mine, all);
++
++    var buf: [reps]f64 = undefined;
++    for (shapes[0..nshapes], 0..) |sh, si| {
++        var hi_us: i64 = 0;
++        for (0..w) |rk| {
++            const base = rk * total + si * reps;
++            for (0..reps) |r| {
++                const ns = all[base + r];
++                if (ns < 0) return error.CalibFollower;
++                buf[r] = @as(f64, @floatFromInt(ns)) / 1e6;
++            }
++            const med = try cm.statistic(&buf, .median);
++            hi_us = @max(hi_us, costs_mod.roundEven(med * 1000.0));
++        }
++        const ms = @as(f64, @floatFromInt(hi_us)) / 1000.0;
++        if (sh.wide) {
++            draft_wide[sh.s - 1] = ms;
++            if (sp.narrow == 0) draft_narrow[sh.s - 1] = ms;
++        } else {
++            draft_narrow[sh.s - 1] = ms;
++        }
++    }
++}
++
+ /// Every text slot released and prefilled again (drafter reset, text but its last token, a pending verify tail kept).
+ fn prefillAll(tgt: iface.Target, gt: anytype, pass: ?iface.Pass, ids: []const u32, lens: []const usize, again: bool) !void {
+     for (lens, 0..) |l, i| {
+@@ -186,6 +301,11 @@ pub fn boot(gpa: Allocator, io: std.Io, m: *model.Model, dir: []const u8, k: cal
+         wr.print("{s}{d:.1}", .{ if (first) "" else ", ", got.costs.windowMs(r) }) catch {};
+         first = false;
+     };
+-    log.info("dsv41 calibration (zig): draft {d:.2} ms, slot {d:.2} ms, verify {s} ms, measured in {d:.1} s{s}{s}{s}", .{ got.costs.draft, got.costs.slot, wr.buffered(), secs, if (path != null) " (stored " else " (not stored", path orelse "", ")" });
++    log.info("dsv41 calibration (zig): draft {d:.2} ms (narrow=[{d:.2},{d:.2},{d:.2},{d:.2}] wide=[{d:.2},{d:.2},{d:.2},{d:.2}]), slot {d:.2} ms, verify {s} ms, measured in {d:.1} s{s}{s}{s}", .{
++        got.costs.draft,
++        got.costs.draft_narrow[0], got.costs.draft_narrow[1], got.costs.draft_narrow[2], got.costs.draft_narrow[3],
++        got.costs.draft_wide[0], got.costs.draft_wide[1], got.costs.draft_wide[2], got.costs.draft_wide[3],
++        got.costs.slot, wr.buffered(), secs, if (path != null) " (stored " else " (not stored", path orelse "", ")",
++    });
+     return .{ .costs = got.costs, .path = path };
+ }
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index 1e964e0e..c21f6e32 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -85,11 +85,16 @@ pub fn readEntry(gpa: Allocator, io: std.Io, path: []const u8) !Costs {
+     return shared(gpa, raw);
+ }
+ 
+-/// `c` after rank 0's share: microsecond ints and back (`Costs.decode(costs.encode())`).
++/// `c` after rank 0's share: microsecond ints and back (`Costs.decode(costs.encode())`), preserving D[S,W].
+ pub fn shared(gpa: Allocator, c: Costs) !Costs {
+     const ints = try c.encode(gpa);
+     defer gpa.free(ints);
+-    return Costs.decode(gpa, ints);
++    var out = try Costs.decode(gpa, ints);
++    for (0..costs_mod.max_draft_slots) |i| {
++        out.draft_narrow[i] = if (c.draft_narrow[i] > 0.0) @as(f64, @floatFromInt(costs_mod.roundEven(c.draft_narrow[i] * 1000.0))) / 1000.0 else 0.0;
++        out.draft_wide[i] = if (c.draft_wide[i] > 0.0) @as(f64, @floatFromInt(costs_mod.roundEven(c.draft_wide[i] * 1000.0))) / 1000.0 else 0.0;
++    }
++    return out;
+ }
+ 
+ const Meta = struct {
+@@ -187,6 +192,8 @@ pub fn store(gpa: Allocator, io: std.Io, dir: []const u8, want: Shape, c: Costs,
+         .verify = c.verify,
+         .draft = c.draft,
+         .slot = c.slot,
++        .draft_narrow = c.draft_narrow,
++        .draft_wide = c.draft_wide,
+         .engine = "zig",
+         .meta = .{
+             .shape = .{ .slots = want.slots, .world = want.world, .dspark = want.dspark, .context = want.context, .id = want.id },
+@@ -226,6 +233,7 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
+     s.adapt_bypass_streams = try @import("sys").environment.value(usize, "TF_DSV41_ADAPT_BYPASS", get("TF_DSV41_ADAPT_BYPASS"), s.adapt_bypass_streams);
+     s.sampled_cal = try @import("sys").environment.value(bool, "TF_DSV41_SAMPLED_CAL", get("TF_DSV41_SAMPLED_CAL"), s.sampled_cal);
+     s.diag = try @import("sys").environment.value(bool, "TF_DSV41_DIAG", get("TF_DSV41_DIAG"), s.diag);
++    s.narrow_width = try @import("sys").environment.value(usize, "TF_DSV41_DSPARK_NARROW", get("TF_DSV41_DSPARK_NARROW"), 0);
+     return s;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/costs.zig b/zig/src/families/deepseek_v41/draft/costs.zig
+index a0cf0431..3fbb952f 100644
+--- a/zig/src/families/deepseek_v41/draft/costs.zig
++++ b/zig/src/families/deepseek_v41/draft/costs.zig
+@@ -4,13 +4,17 @@ const Allocator = std.mem.Allocator;
+ 
+ pub const max_rows = 64; // the widest row-graph bucket (TF_DSV41_GRAPH_ROWS_MAX)
+ pub const slot_rows = 16; // a slot's window at most (MAX_ROWS)
++pub const max_draft_slots = 4; // reachable D[S, W] draft table width (S = 1..4)
+ pub const wide = [_]u32{ 24, 32, 48, 64 }; // the shared buckets calib.py times on several slots
+ 
+ /// `verify[r - 1]`: ms of a window of r rows in total; `draft`: one DSpark pass; `slot`: each further slot's ms.
++/// `draft_narrow[s - 1]` / `draft_wide[s - 1]`: direct graphed D[S, W] pass ms for S=1..4 (0.0 = fallback to `draft`).
+ pub const Costs = struct {
+     verify: []f64,
+     draft: f64,
+     slot: f64 = 0.0,
++    draft_narrow: [max_draft_slots]f64 = @splat(0.0),
++    draft_wide: [max_draft_slots]f64 = @splat(0.0),
+ 
+     pub fn deinit(c: *Costs, gpa: Allocator) void {
+         gpa.free(c.verify);
+@@ -23,7 +27,18 @@ pub const Costs = struct {
+     }
+ 
+     pub fn clone(c: Costs, gpa: Allocator) !Costs {
+-        return .{ .verify = try gpa.dupe(f64, c.verify), .draft = c.draft, .slot = c.slot };
++        return .{ .verify = try gpa.dupe(f64, c.verify), .draft = c.draft, .slot = c.slot, .draft_narrow = c.draft_narrow, .draft_wide = c.draft_wide };
++    }
++
++    /// Direct D[S, W] draft pass ms for `windows` slots and `wide` (true=W_wide, false=W_narrow), falling back to `draft`.
++    pub fn draftMs(c: Costs, windows: u64, is_wide: bool) f64 {
++        const idx: usize = @intCast(@max(1, @min(windows, max_draft_slots)) - 1);
++        const tab = if (is_wide) c.draft_wide else c.draft_narrow;
++        if (tab[idx] > 0.0) return tab[idx];
++        const alt = if (is_wide) c.draft_narrow else c.draft_wide;
++        if (alt[idx] > 0.0) return alt[idx];
++        if (tab[0] > 0.0) return tab[0];
++        return c.draft;
+     }
+ 
+     /// A window of `rows` rows, clamped to the table (Python window_ms).
+@@ -57,13 +72,25 @@ pub const Costs = struct {
+         return .{ .verify = verify, .draft = @as(f64, @floatFromInt(ints[0])) / 1000.0, .slot = @as(f64, @floatFromInt(ints[1])) / 1000.0 };
+     }
+ 
+-    /// Python's cached calibration (`calib-<key>.json`: verify, draft, slot); at least 2 rows.
++    /// Python's cached calibration (`calib-<key>.json`: verify, draft, slot, optional draft_narrow/draft_wide); at least 2 rows.
+     pub fn parseJson(gpa: Allocator, bytes: []const u8) !Costs {
+-        const File = struct { verify: []f64, draft: f64, slot: f64 = 0.0 };
++        const File = struct {
++            verify: []f64,
++            draft: f64,
++            slot: f64 = 0.0,
++            draft_narrow: [max_draft_slots]f64 = @splat(0.0),
++            draft_wide: [max_draft_slots]f64 = @splat(0.0),
++        };
+         const parsed = try std.json.parseFromSlice(File, gpa, bytes, .{ .ignore_unknown_fields = true });
+         defer parsed.deinit();
+         if (parsed.value.verify.len < 2) return error.BadCosts;
+-        var c: Costs = .{ .verify = try gpa.dupe(f64, parsed.value.verify), .draft = parsed.value.draft, .slot = parsed.value.slot };
++        var c: Costs = .{
++            .verify = try gpa.dupe(f64, parsed.value.verify),
++            .draft = parsed.value.draft,
++            .slot = parsed.value.slot,
++            .draft_narrow = parsed.value.draft_narrow,
++            .draft_wide = parsed.value.draft_wide,
++        };
+         errdefer c.deinit(gpa);
+         if (!c.plausible()) return error.ImplausibleCosts;
+         return c;
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 99cfce91..192f67f6 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -26,6 +26,7 @@ pub const Settings = struct {
+     adapt_bypass_streams: usize = 0, // TF_DSV41_ADAPT_BYPASS: min active streams for hysteresis-gated adaptive bypass (0 = off)
+     sampled_cal: bool = false, // TF_DSV41_SAMPLED_CAL: separate greedy (T=0) and sampled (T>0) calibration
+     diag: bool = false, // TF_DSV41_DIAG: compact row-bucket & margin calibration summary logs
++    narrow_width: usize = 0, // TF_DSV41_DSPARK_NARROW: adaptive narrow width (0 = off) for width-aware D[S,W] pricing
+ };
+ 
+ /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
+@@ -90,6 +91,7 @@ pub const Slot = struct {
+     used_margin: [slot_rows]f64 = @splat(-1.0), // coupled-Gumbel margins for this window
+     used_len: usize = 0,
+     drafted: bool = false,
++    draft_wide: bool = false,
+     sampled: bool = false,
+     first: ?First = null, // a zero-depth round's first draft, until its bonus
+     q1: ?f64 = null,
+@@ -110,7 +112,7 @@ pub const Slot = struct {
+     }
+ };
+ 
+-const Acc = struct { slot: u32, tokens: f64, rows: u64, drafted: bool };
++const Acc = struct { slot: u32, tokens: f64, rows: u64, drafted: bool, draft_wide: bool = false };
+ 
+ pub const Depth = struct {
+     gpa: Allocator,
+@@ -185,7 +187,7 @@ pub const Depth = struct {
+             const s = st.rounds.sums();
+             return s.tokens / s.ms;
+         }
+-        return 2.0 / (d.costs.windowMs(2) + d.costs.draft);
++        return 2.0 / (d.costs.windowMs(2) + d.costs.draftMs(1, d.set.narrow_width == 0));
+     }
+ 
+     fn least(d: *const Depth, alone: bool, first: ?u32) usize {
+@@ -239,6 +241,7 @@ pub const Depth = struct {
+         }
+         st.useWithMargin(conf[0..k], if (is_sampled) margins else &.{});
+         st.drafted = true;
++        st.draft_wide = (d.set.narrow_width == 0 or conf.len > d.set.narrow_width);
+         return k;
+     }
+ 
+@@ -256,8 +259,12 @@ pub const Depth = struct {
+ 
+     /// Modelled ms of a round: its window of `rows` total rows, each further window's overhead, the pass.
+     pub fn roundMs(d: *const Depth, rows: u64, windows: u64, drafted: bool) f64 {
++        return d.roundMsWidth(rows, windows, drafted, d.set.narrow_width == 0);
++    }
++
++    pub fn roundMsWidth(d: *const Depth, rows: u64, windows: u64, drafted: bool, is_wide: bool) f64 {
+         return d.costs.rowsMs(@intCast(rows)) + d.costs.slot * @as(f64, @floatFromInt(windows -| 1)) +
+-            (if (drafted) d.costs.draft else 0.0) + (if (d.set.joint == 2) d.set.host_ms else 0.0);
++            (if (drafted) d.costs.draftMs(windows, is_wide) else 0.0) + (if (d.set.joint == 2) d.set.host_ms else 0.0);
+     }
+ 
+     /// The open round's commits -> one (tokens, modelled ms) of the aggregate rate by its windows.
+@@ -266,13 +273,15 @@ pub const Depth = struct {
+         var tokens: f64 = 0.0;
+         var rows: u64 = 0;
+         var drafted = false;
++        var wide = false;
+         for (d.acc.items) |a| {
+             tokens += a.tokens;
+             rows += a.rows;
+             drafted = drafted or a.drafted;
++            wide = wide or a.draft_wide;
+         }
+         const n = d.acc.items.len;
+-        const round_ms = d.roundMs(rows, n, drafted);
++        const round_ms = d.roundMsWidth(rows, n, drafted, wide);
+         if (drafted or d.set.adapt_bypass_streams == 0) {
+             d.agg[@min(n, costs_rows)].push(.{ .tokens = tokens, .ms = round_ms });
+         }
+@@ -353,7 +362,7 @@ pub const Depth = struct {
+             return s.tokens / s.ms;
+         }
+         const n: u64 = @max(1, windows);
+-        return 2.0 * @as(f64, @floatFromInt(n)) / d.roundMs(2 * n, n, true);
++        return 2.0 * @as(f64, @floatFromInt(n)) / d.roundMsWidth(2 * n, n, true, d.set.narrow_width == 0 and n <= 3);
+     }
+ 
+     /// The slot's recent tokens a round, null before its first commit.
+@@ -468,6 +477,7 @@ pub const Depth = struct {
+             const st = try d.state(a.slot);
+             st.useWithMargin(a.conf[0..k], if (a.sampled) a.margin else &.{});
+             st.drafted = t > 0;
++            st.draft_wide = (d.set.narrow_width == 0 or a.conf.len > d.set.narrow_width);
+             if (k < t) {
+                 const next_tok: ?u32 = if (k < a.tokens.len) a.tokens[k] else if (k == 0) a.first else null;
+                 if (next_tok) |tok| {
+@@ -525,7 +535,7 @@ pub const Depth = struct {
+         };
+         const st = try d.state(slot);
+         const got: f64 = @floatFromInt(tokens orelse keep);
+-        try d.acc.append(d.gpa, .{ .slot = slot, .tokens = got, .rows = rows, .drafted = st.drafted });
++        try d.acc.append(d.gpa, .{ .slot = slot, .tokens = got, .rows = rows, .drafted = st.drafted, .draft_wide = st.draft_wide });
+         if (st.drafted) {
+             const ul = @min(st.used_len, rows -| 1);
+             const used = st.used[0..ul];
+@@ -537,11 +547,12 @@ pub const Depth = struct {
+             st.first = null; // bypassed or undrafted round: no counterfactual observation
+         }
+         if (tokens != null) st.first = null; // tree rounds: keep counterfactual strictly on plain main chains
+-        var ms = d.costs.windowMs(@intCast(rows)) + (if (st.drafted) d.costs.draft else 0.0);
++        var ms = d.costs.windowMs(@intCast(rows)) + (if (st.drafted) d.costs.draftMs(1, st.draft_wide) else 0.0);
+         if (st.ms) |m| ms = m;
+         st.rounds.push(.{ .tokens = got, .ms = ms });
+         st.used_len = 0;
+         st.drafted = false;
++        st.draft_wide = false;
+         st.ms = null;
+         st.rows = rows;
+         st.keep = keep;

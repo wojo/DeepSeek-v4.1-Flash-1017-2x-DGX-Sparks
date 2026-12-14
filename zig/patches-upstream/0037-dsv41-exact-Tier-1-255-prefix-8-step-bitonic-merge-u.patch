@@ -1,0 +1,701 @@
+From 209db7bded6b41f0f61bdbe0dc878e58bce6c4a4 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:35:21 +0200
+Subject: [PATCH 37/43] dsv41: exact Tier-1 (255 prefix + 8-step bitonic merge
+ + u==1.0 fix) and Tier-2 Top-3 GPU nucleus sampling
+
+---
+ zig/kernels/cuda/deepseek_v41/sampling.cu     | 380 ++++++++++++++++--
+ .../families/deepseek_v41/sampling_gpu.zig    |  44 +-
+ .../deepseek_v41/sampling_kernels.zig         | 121 ++++++
+ 3 files changed, 518 insertions(+), 27 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index 91b7234d..b4749d6d 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -232,6 +232,7 @@ struct DraftChainSlot {
+ };
+ 
+ __device__ __forceinline__ bool gb_beneath(double d, double u, double x, double lead) {
++    if (!(u > 0.0 && u < 1.0)) return false;
+     if (!(fabs(x) <= 1e6 && fabs(lead) <= 1e6)) return false;
+     if (d >= 38.0) return true;
+     if (d >= 16.0) return u < 0.9999998;
+@@ -242,6 +243,36 @@ __device__ __forceinline__ bool gb_beneath(double d, double u, double x, double
+     return false;
+ }
+ 
++struct GumbelTop3 {
++    GumbelPair p[3];
++};
++
++__device__ __forceinline__ void gb_top3_init(double (&sc)[3], unsigned long long (&key)[3], bool (&has)[3]) {
++    const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++#pragma unroll
++    for (int i = 0; i < 3; ++i) {
++        sc[i] = neg_inf;
++        key[i] = 0ull;
++        has[i] = false;
++    }
++}
++
++__device__ __forceinline__ void gb_top3_insert(double (&sc)[3], unsigned long long (&key)[3], bool (&has)[3],
++                                               double vsc, unsigned long long vkey, bool vhas) {
++    if (!vhas) return;
++    if ((has[0] && vkey == key[0]) || (has[1] && vkey == key[1]) || (has[2] && vkey == key[2])) return;
++    if (gb_better(vsc, vkey, true, sc[0], key[0], has[0])) {
++        sc[2] = sc[1]; key[2] = key[1]; has[2] = has[1];
++        sc[1] = sc[0]; key[1] = key[0]; has[1] = has[0];
++        sc[0] = vsc;   key[0] = vkey;   has[0] = true;
++    } else if (gb_better(vsc, vkey, true, sc[1], key[1], has[1])) {
++        sc[2] = sc[1]; key[2] = key[1]; has[2] = has[1];
++        sc[1] = vsc;   key[1] = vkey;   has[1] = true;
++    } else if (gb_better(vsc, vkey, true, sc[2], key[2], has[2])) {
++        sc[2] = vsc;   key[2] = vkey;   has[2] = true;
++    }
++}
++
+ __device__ __forceinline__ float gb_bf16_to_f32(unsigned short bits) {
+     return __uint_as_float((unsigned int)bits << 16);
+ }
+@@ -819,46 +850,83 @@ dsv41_sampling_nucleus_choose_packed(const float* __restrict__ g, int W, int n,
+         const int w = i / k;
+         const int j = i - w * k;
+         const float* row = g + ((long long)w * n + r) * row_stride;
+-        const unsigned int id = __float_as_uint(row[k + j]);
+-        keys[i] = gb_logit_key(row[j], id);
++        const int lid = __float_as_int(row[k + j]);
++        const unsigned long long kk = (lid >= 0) ? gb_logit_key(row[j], (unsigned int)lid) : 0ull;
++        if (W == 2 && (k & (k - 1)) == 0) {
++            keys[w == 0 ? j : (2 * k - 1 - j)] = kk;
++        } else {
++            keys[i] = kk;
++        }
+     }
+     int m = 1;
+     while (m < C) m <<= 1;
+     for (int i = C + t; i < m; i += NT) keys[i] = 0ull;
+     __syncthreads();
+ 
+-    for (int size = 2; size <= m; size <<= 1) {
+-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+-            for (int i = t; i < m; i += NT) {
++    if (W == 2 && (k & (k - 1)) == 0) {
++        // Both rank-local top-k lists are already sorted descending; reversing rank 1 gives a 2k bitonic sequence (8 steps for k=128).
++        for (int stride = k; stride > 0; stride >>= 1) {
++            for (int i = t; i < 2 * k; i += NT) {
+                 const int j = i ^ stride;
+                 if (j > i) {
+-                    const bool desc = (i & size) == 0;
+                     const unsigned long long a = keys[i], b = keys[j];
+-                    if (desc ? a < b : a > b) { keys[i] = b; keys[j] = a; }
++                    if (a < b) { keys[i] = b; keys[j] = a; }
+                 }
+             }
+             __syncthreads();
+         }
++    } else {
++        for (int size = 2; size <= m; size <<= 1) {
++            for (int stride = size >> 1; stride > 0; stride >>= 1) {
++                for (int i = t; i < m; i += NT) {
++                    const int j = i ^ stride;
++                    if (j > i) {
++                        const bool desc = (i & size) == 0;
++                        const unsigned long long a = keys[i], b = keys[j];
++                        if (desc ? a < b : a > b) { keys[i] = b; keys[j] = a; }
++                    }
++                }
++                __syncthreads();
++            }
++        }
+     }
+ 
+     const NucleusRowParam pr = params[r];
+-    const int n_cand = (pr.count > 0 && pr.count < C) ? pr.count : C;
+     const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++    __shared__ int s_cert;
++    __shared__ unsigned long long s_cut;
+ 
+     if (t == 0) {
+         const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
+         double max_m = neg_inf;
++        unsigned long long cut = 0ull;
+         for (int w = 0; w < W; ++w) {
+-            const double* st = reinterpret_cast<const double*>(g + ((long long)w * n + r) * row_stride + 2 * k);
++            const float* wrow = g + ((long long)w * n + r) * row_stride;
++            const double* st = reinterpret_cast<const double*>(wrow + 2 * k);
+             if (st[0] > max_m) max_m = st[0];
++            const int lid = __float_as_int(wrow[2 * k - 1]);
++            if (lid >= 0) {
++                const unsigned long long wk = gb_logit_key(wrow[k - 1], (unsigned int)lid);
++                if (wk > cut) cut = wk;
++            }
+         }
+         double z = 0.0;
+         for (int w = 0; w < W; ++w) {
+             const double* st = reinterpret_cast<const double*>(g + ((long long)w * n + r) * row_stride + 2 * k);
+             if (st[0] != neg_inf) z += st[1] * exp(st[0] / tt - max_m / tt);
+         }
+-        const double top = (double)gb_key_val(keys[0]);
+-        if (n_cand >= 2 && isfinite(top) && isfinite(z) && z > 0.0 && top == max_m) {
++        // Inclusive total-key certified prefix: every un-transmitted token in the vocab has key < cut.
++        int lo = 0, hi = C;
++        while (lo < hi) {
++            const int mid = (lo + hi) >> 1;
++            if (keys[mid] != 0ull && keys[mid] >= cut) lo = mid + 1;
++            else hi = mid;
++        }
++        const int cert = lo;
++        const double top = cert > 0 ? (double)gb_key_val(keys[0]) : neg_inf;
++        s_cert = cert;
++        s_cut = cut;
++        if (cert >= 1 && isfinite(top) && isfinite(z) && z > 0.0 && top == max_m) {
+             s_z = z;
+             s_s0 = top / tt;
+             s_ok_init = 1;
+@@ -871,7 +939,8 @@ dsv41_sampling_nucleus_choose_packed(const float* __restrict__ g, int W, int n,
+ 
+     if (s_ok_init) {
+         const double s0 = s_s0;
+-        for (int j = t; j < n_cand; j += NT) {
++        const int cert = s_cert;
++        for (int j = t; j < cert; j += NT) {
+             const double x = (double)gb_key_val(keys[j]) / tt;
+             s_w[j] = exp(x - s0);
+         }
+@@ -881,30 +950,31 @@ dsv41_sampling_nucleus_choose_packed(const float* __restrict__ g, int W, int n,
+             double cum = 0.0;
+             int below = 0;
+             bool ok = true;
+-            for (int j = 0; j < n_cand; ++j) {
++            bool crossed = false;
++            for (int j = 0; j < cert; ++j) {
+                 cum += s_w[j] / z;
+-                // Wide 1e-4 guard absorbs FP32 SFU expf sum error (<2e-5 worst-case), falling back to exact FP64 wholeRow.
++                // Wide 1e-4 guard absorbs FP32 SFU expf sum error (<2e-5 worst-case), falling back to Tier-2 FP64 or wholeRow.
+                 if (fabs(cum - pr.top_p) <= 1e-4) { ok = false; break; }
+                 if (cum < pr.top_p) {
+                     below++;
+                 } else {
++                    crossed = true;
+                     break;
+                 }
+             }
+             int keep = -1;
+-            if (ok) {
++            if (ok && (crossed || s_cut == 0ull)) {
+                 int kp = below + 1;
+-                if (kp < n_cand && gb_key_val(keys[kp - 1]) > gb_key_val(keys[n_cand - 1])) {
+-                    if (pr.min_p > 0.0) {
+-                        const double floor_val = s0 + log(pr.min_p);
+-                        int okc = 0;
+-                        for (int j = 0; j < kp; ++j) {
+-                            if ((double)gb_key_val(keys[j]) / tt >= floor_val) okc++;
+-                        }
+-                        if (okc < kp) kp = okc;
++                if (kp > cert) kp = cert;
++                if (pr.min_p > 0.0) {
++                    const double floor_val = s0 + log(pr.min_p);
++                    int okc = 0;
++                    for (int j = 0; j < kp; ++j) {
++                        if ((double)gb_key_val(keys[j]) / tt >= floor_val) okc++;
+                     }
+-                    keep = kp > 1 ? kp : 1;
++                    if (okc < kp) kp = okc;
+                 }
++                keep = kp > 1 ? kp : 1;
+             }
+             s_keep = keep;
+         }
+@@ -1254,3 +1324,265 @@ dsv41_draft_chain(const float* __restrict__ gathered, int W, int k, int n, int g
+         prev = s_prev;
+     }
+ }
++
++// Tier-2 exact GPU nucleus certification (0046): Global Top-3 Keyed Gumbel + exact FP64 prefix mass (A_k / Z < top_p).
++// Runs ONLY on failed Tier-1 rows (row_idx[0..n_fail-1]); resolves >=99.9875% of remaining rows with ~80 B/row/rank RoCE.
++extern "C" __global__ void __launch_bounds__(dsv41_sampling_gpu::NT)
++dsv41_sampling_top3_chunk(const float* __restrict__ lg, long long ld, int C, int chunk, int id0,
++                          const dsv41_sampling_gpu::NucleusRowParam* __restrict__ params,
++                          const float* __restrict__ gathered, int W, int n, int k, int row_stride,
++                          const int* __restrict__ row_idx, int n_fail,
++                          dsv41_sampling_gpu::GumbelTop3* __restrict__ part3) {
++    using namespace dsv41_sampling_gpu;
++    __shared__ double s_sc[NT / 32][3];
++    __shared__ unsigned long long s_key[NT / 32][3];
++    __shared__ int s_has[NT / 32][3];
++
++    const int f = blockIdx.y;
++    if (f >= n_fail) return;
++    const int r = row_idx[f];
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const NucleusRowParam pr = params[r];
++    const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++    const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++    double max_m = neg_inf;
++    for (int w = 0; w < W; ++w) {
++        const double* st = reinterpret_cast<const double*>(gathered + ((long long)w * n + r) * row_stride + 2 * k);
++        if (st[0] > max_m) max_m = st[0];
++    }
++    const bool use_minp = (pr.min_p > 0.0 && pr.min_p < 1.0 && isfinite(max_m));
++    const double floor_val = use_minp ? (max_m / tt + log(pr.min_p)) : neg_inf;
++    const unsigned long long base = gb_key_base(pr.seed, pr.pos);
++
++    const float* row = lg + (long long)r * ld;
++    const int c0 = blockIdx.x * chunk;
++    const int c1 = min(C, c0 + chunk);
++
++    double sc[3];
++    unsigned long long key[3];
++    bool has[3];
++    gb_top3_init(sc, key, has);
++
++    for (int c = c0 + tid; c < c1; c += NT) {
++        const float v = row[c];
++        const double x = (double)v / tt;
++        if (use_minp && x < floor_val) continue;
++        const unsigned int id = (unsigned int)(id0 + c);
++        const double u = gb_uniform(base, (unsigned long long)id);
++        if (has[2] && gb_beneath(sc[2] - x, u, x, sc[2])) continue;
++        const double s = x - log(-log(u));
++        const unsigned long long kk = gb_logit_key(v, id);
++        gb_top3_insert(sc, key, has, s, kk, true);
++    }
++
++    // Warp reduction of top-3 via shuffle.
++    for (int o = 16; o > 0; o >>= 1) {
++#pragma unroll
++        for (int j = 0; j < 3; ++j) {
++            const double osc = __shfl_xor_sync(0xFFFFFFFFu, sc[j], o);
++            const unsigned long long okey = __shfl_xor_sync(0xFFFFFFFFu, key[j], o);
++            const int ohas = __shfl_xor_sync(0xFFFFFFFFu, has[j] ? 1 : 0, o);
++            gb_top3_insert(sc, key, has, osc, okey, ohas != 0);
++        }
++    }
++    if (lane == 0) {
++#pragma unroll
++        for (int j = 0; j < 3; ++j) {
++            s_sc[warp][j] = sc[j];
++            s_key[warp][j] = key[j];
++            s_has[warp][j] = has[j] ? 1 : 0;
++        }
++    }
++    __syncthreads();
++
++    if (tid == 0) {
++        double bsc[3];
++        unsigned long long bkey[3];
++        bool bhas[3];
++        gb_top3_init(bsc, bkey, bhas);
++        for (int w = 0; w < NT / 32; ++w) {
++#pragma unroll
++            for (int j = 0; j < 3; ++j)
++                gb_top3_insert(bsc, bkey, bhas, s_sc[w][j], s_key[w][j], s_has[w][j] != 0);
++        }
++        GumbelTop3 out;
++#pragma unroll
++        for (int j = 0; j < 3; ++j) {
++            out.p[j].score = bhas[j] ? bsc[j] : neg_inf;
++            out.p[j].key = bhas[j] ? bkey[j] : 0ull;
++        }
++        part3[(long long)f * gridDim.x + blockIdx.x] = out;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_sampling_top3_fin(const dsv41_sampling_gpu::GumbelTop3* __restrict__ part3, int chunks, int n_fail,
++                        dsv41_sampling_gpu::GumbelTop3* __restrict__ out3) {
++    using namespace dsv41_sampling_gpu;
++    if (threadIdx.x != 0) return;
++    const int f = blockIdx.x;
++    if (f >= n_fail) return;
++    const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++    double bsc[3];
++    unsigned long long bkey[3];
++    bool bhas[3];
++    gb_top3_init(bsc, bkey, bhas);
++    for (int j = 0; j < chunks; ++j) {
++        const GumbelTop3 t3 = part3[(long long)f * chunks + j];
++#pragma unroll
++        for (int q = 0; q < 3; ++q) {
++            const bool h = (t3.p[q].key != 0ull) || (t3.p[q].score > neg_inf);
++            gb_top3_insert(bsc, bkey, bhas, t3.p[q].score, t3.p[q].key, h);
++        }
++    }
++    GumbelTop3 out;
++#pragma unroll
++    for (int q = 0; q < 3; ++q) {
++        out.p[q].score = bhas[q] ? bsc[q] : neg_inf;
++        out.p[q].key = bhas[q] ? bkey[q] : 0ull;
++    }
++    out3[f] = out;
++}
++
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_sampling_top3_merge(const dsv41_sampling_gpu::GumbelTop3* __restrict__ gathered3, int W, int n_fail,
++                          dsv41_sampling_gpu::GumbelTop3* __restrict__ global_top3) {
++    using namespace dsv41_sampling_gpu;
++    if (threadIdx.x != 0) return;
++    const int f = blockIdx.x;
++    if (f >= n_fail) return;
++    const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++    double bsc[3];
++    unsigned long long bkey[3];
++    bool bhas[3];
++    gb_top3_init(bsc, bkey, bhas);
++    for (int w = 0; w < W; ++w) {
++        const GumbelTop3 t3 = gathered3[(long long)w * n_fail + f];
++#pragma unroll
++        for (int q = 0; q < 3; ++q) {
++            const bool h = (t3.p[q].key != 0ull) || (t3.p[q].score > neg_inf);
++            gb_top3_insert(bsc, bkey, bhas, t3.p[q].score, t3.p[q].key, h);
++        }
++    }
++    GumbelTop3 out;
++#pragma unroll
++    for (int q = 0; q < 3; ++q) {
++        out.p[q].score = bhas[q] ? bsc[q] : neg_inf;
++        out.p[q].key = bhas[q] ? bkey[q] : 0ull;
++    }
++    global_top3[f] = out;
++}
++
++extern "C" __global__ void __launch_bounds__(dsv41_sampling_gpu::NT)
++dsv41_sampling_top3_mass_chunk(const float* __restrict__ lg, long long ld, int C, int chunk, int id0,
++                               const dsv41_sampling_gpu::NucleusRowParam* __restrict__ params,
++                               const float* __restrict__ gathered, int W, int n, int k, int row_stride,
++                               const int* __restrict__ row_idx, int n_fail,
++                               const dsv41_sampling_gpu::GumbelTop3* __restrict__ global_top3,
++                               double* __restrict__ part4) {
++    using namespace dsv41_sampling_gpu;
++    __shared__ double red[4][NT / 32];
++    const int f = blockIdx.y;
++    if (f >= n_fail) return;
++    const int r = row_idx[f];
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const NucleusRowParam pr = params[r];
++    const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++    const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++    double max_m = neg_inf;
++    for (int w = 0; w < W; ++w) {
++        const double* st = reinterpret_cast<const double*>(gathered + ((long long)w * n + r) * row_stride + 2 * k);
++        if (st[0] > max_m) max_m = st[0];
++    }
++    const GumbelTop3 t3 = global_top3[f];
++    const unsigned long long k0 = t3.p[0].key, k1 = t3.p[1].key, k2 = t3.p[2].key;
++    const float* row = lg + (long long)r * ld;
++    const int c0 = blockIdx.x * chunk;
++    const int c1 = min(C, c0 + chunk);
++
++    double sz = 0.0, a0 = 0.0, a1 = 0.0, a2 = 0.0;
++    if (isfinite(max_m)) {
++        const double mt = max_m / tt;
++        for (int c = c0 + tid; c < c1; c += NT) {
++            const float v = row[c];
++            const double arg = (double)v / tt - mt;
++            if (arg >= -746.0) {
++                const double wv = exp(arg);
++                const unsigned long long kk = gb_logit_key(v, (unsigned int)(id0 + c));
++                sz += wv;
++                if (k0 != 0ull && kk > k0) a0 += wv;
++                if (k1 != 0ull && kk > k1) a1 += wv;
++                if (k2 != 0ull && kk > k2) a2 += wv;
++            }
++        }
++    }
++    for (int o = 16; o > 0; o >>= 1) {
++        sz += __shfl_xor_sync(0xFFFFFFFFu, sz, o);
++        a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, o);
++        a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, o);
++        a2 += __shfl_xor_sync(0xFFFFFFFFu, a2, o);
++    }
++    if (lane == 0) {
++        red[0][warp] = sz;
++        red[1][warp] = a0;
++        red[2][warp] = a1;
++        red[3][warp] = a2;
++    }
++    __syncthreads();
++    if (tid < 4) {
++        double s = 0.0;
++        for (int w = 0; w < NT / 32; ++w) s += red[tid][w];
++        part4[((long long)f * gridDim.x + blockIdx.x) * 4 + tid] = s;
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_sampling_top3_mass_fin(const double* __restrict__ part4, int chunks, int n_fail, double* __restrict__ local4) {
++    const int f = blockIdx.x;
++    if (f >= n_fail || threadIdx.x >= 4) return;
++    const int q = threadIdx.x;
++    double s = 0.0;
++    for (int j = 0; j < chunks; ++j) s += part4[((long long)f * chunks + j) * 4 + q];
++    local4[(long long)f * 4 + q] = s;
++}
++
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_sampling_top3_certify(const double* __restrict__ gathered4,
++                            const dsv41_sampling_gpu::GumbelTop3* __restrict__ global_top3,
++                            int W, int n_fail, const int* __restrict__ row_idx,
++                            const dsv41_sampling_gpu::NucleusRowParam* __restrict__ params,
++                            long long* __restrict__ out_dev, long long* __restrict__ out_status) {
++    using namespace dsv41_sampling_gpu;
++    if (threadIdx.x != 0) return;
++    const int f = blockIdx.x;
++    if (f >= n_fail) return;
++    const int r = row_idx[f];
++    const NucleusRowParam pr = params[r];
++    double tot[4] = {0.0, 0.0, 0.0, 0.0};
++    for (int w = 0; w < W; ++w) {
++        const double* row = gathered4 + ((long long)w * n_fail + f) * 4;
++        tot[0] += row[0];
++        tot[1] += row[1];
++        tot[2] += row[2];
++        tot[3] += row[3];
++    }
++    const double z = tot[0];
++    if (!isfinite(z) || z <= 0.0) return;
++    const GumbelTop3 t3 = global_top3[f];
++    for (int q = 0; q < 3; ++q) {
++        if (t3.p[q].key == 0ull) break;
++        const double mass = tot[1 + q] / z;
++        if (!isfinite(mass)) break;
++        if (fabs(mass - pr.top_p) <= 1e-9) break;  // boundary ambiguous: fall back to exact wholeRow
++        if (mass < pr.top_p) {
++            const long long tok = (long long)(0xFFFFFFFFull - (t3.p[q].key & 0xFFFFFFFFull));
++            out_dev[r] = tok;
++            out_status[r] = tok;
++            return;
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/sampling_gpu.zig b/zig/src/families/deepseek_v41/sampling_gpu.zig
+index 053a2f81..a30b51c9 100644
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -34,7 +34,7 @@ pub const GpuSampler = struct {
+     chosen: ?cuda.DeviceBuffer = null,
+     status_dev: ?cuda.DeviceBuffer = null,
+     params_dev: ?cuda.DeviceBuffer = null,
+-    gpu_bufs: [4]?cuda.DeviceBuffer = @splat(null),
++    gpu_bufs: [6]?cuda.DeviceBuffer = @splat(null),
+     /// TF_DSV41_SAMP_BATCH=1 (rank 0 decides): a forward's keyed segments in one call, one gather a forward
+     batch: bool = false,
+     /// the batched call's per-segment device-choice start (null: none), for its hook
+@@ -319,12 +319,15 @@ pub const GpuSampler = struct {
+         }
+         try cuda.DeviceBuffer.uploadAsync(x.params_dev.?, 0, std.mem.sliceAsBytes(hp), stream.handle);
+ 
+-        if (x.gpu.fns.nuc_fast != null and k <= 128) {
+-            // Fast batched parallel top-k + FP32-SFU stats + single combined RoCE allGather (100% bit-exact via 1e-4 wholeRow guard).
++        const use_fast = x.gpu.fns.nuc_fast != null and k <= 128;
++        var gathered_dev: u64 = 0;
++        if (use_fast) {
++            // Fast batched parallel top-k + FP32-SFU stats + single combined RoCE allGather (100% bit-exact via 1e-4 guard + Tier-2 FP64 + wholeRow).
+             const row_f32 = 2 * k + 4;
+             const chunks = std.math.divCeil(usize, V, @import("dsv41_kernels").sampling.Functions.chunk) catch unreachable;
+             const packed_ = try vt.scratch(dev.ptr, 0, 4 * n * row_f32);
+             const gathered = try vt.scratch(dev.ptr, 1, 4 * W * n * row_f32);
++            gathered_dev = gathered;
+             const part_keys = try vt.scratch(dev.ptr, 2, 8 * n * 8 * k);
+             const psum = try vt.scratch(dev.ptr, 3, 8 * n * chunks);
+             const id0: u32 = x.p.lo orelse @intCast(f.comm.rank() * V);
+@@ -353,6 +356,41 @@ pub const GpuSampler = struct {
+             }
+         }
+         try x.done.?.synchronize();
++
++        // Tier-2 exact GPU nucleus certification (0046): Global Top-3 Keyed Gumbel + exact FP64 prefix mass on failed Tier-1 rows.
++        if (use_fast and x.gpu.fns.nuc_top3 != null) {
++            var fail_buf: [64]i32 = undefined;
++            var n_fail: usize = 0;
++            for (segs) |g| {
++                const a = g.row0 - r0;
++                for (0..g.n) |i| {
++                    if (st_host[a + i] < 0 and n_fail < fail_buf.len) {
++                        fail_buf[n_fail] = @intCast(a + i);
++                        n_fail += 1;
++                    }
++                }
++            }
++            if (n_fail > 0) {
++                const chunks = std.math.divCeil(usize, V, @import("dsv41_kernels").sampling.Functions.chunk) catch unreachable;
++                const id0: u32 = x.p.lo orelse @intCast(f.comm.rank() * V);
++                const row_idx_dev = try x.gpuScratch(0, 4 * n_fail);
++                const part_dev = try x.gpuScratch(1, @max(48 * n_fail * chunks, 32 * n_fail * chunks));
++                const local_dev = try x.gpuScratch(2, @max(48 * n_fail, 32 * n_fail));
++                const gath_dev = try x.gpuScratch(3, @max(48 * W * n_fail, 32 * W * n_fail));
++                const gtop3_dev = try x.gpuScratch(4, 48 * n_fail);
++                try cuda.DeviceBuffer.uploadAsync(x.gpu_bufs[0].?, 0, std.mem.sliceAsBytes(fail_buf[0..n_fail]), stream.handle);
++                try x.gpu.fns.top3Local(stream, span, V, V, id0, x.params_dev.?.ptr, gathered_dev, W, n, k, row_idx_dev, n_fail, part_dev, local_dev);
++                try f.comm.allGather(local_dev, gath_dev, 6 * n_fail, .f64, stream.handle);
++                try x.gpu.fns.top3Merge(stream, gath_dev, W, n_fail, gtop3_dev);
++                try x.gpu.fns.top3MassLocal(stream, span, V, V, id0, x.params_dev.?.ptr, gathered_dev, W, n, k, row_idx_dev, n_fail, gtop3_dev, part_dev, local_dev);
++                try f.comm.allGather(local_dev, gath_dev, 4 * n_fail, .f64, stream.handle);
++                try x.gpu.fns.top3Certify(stream, gath_dev, gtop3_dev, W, n_fail, row_idx_dev, x.params_dev.?.ptr, x.chosen.?.ptr, x.status_dev.?.ptr);
++                try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(st_host.ptr), x.status_dev.?.ptr, 8 * n, stream.handle), "cuMemcpyDtoHAsync");
++                try x.done.?.record(stream);
++                try x.done.?.synchronize();
++            }
++        }
++
+         x.p.whole_rows = 0;
+         for (segs, pos0) |g, p0_opt| {
+             const a = g.row0 - r0;
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 92ef3e7d..1688b19e 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -25,6 +25,17 @@ pub const Functions = struct {
+     draft_chain_fn: ?cuda.Function = null,
+     /// Fast batched parallel GPU nucleus kernels (single combined RoCE allGather, FP32 SFU expf sum)
+     nuc_fast: ?NucFast = null,
++    /// Tier-2 exact GPU nucleus certification (Global Top-3 Keyed Gumbel + exact FP64 prefix mass)
++    nuc_top3: ?NucTop3 = null,
++
++    pub const NucTop3 = struct {
++        top3_chunk: cuda.Function,
++        top3_fin: cuda.Function,
++        top3_merge: cuda.Function,
++        mass_chunk: cuda.Function,
++        mass_fin: cuda.Function,
++        certify: cuda.Function,
++    };
+ 
+     pub const NucFast = struct {
+         top_part: cuda.Function,
+@@ -129,9 +140,34 @@ pub const Functions = struct {
+             .stats_fin_pack = nfs[3],
+             .choose_packed = nfs[4],
+         };
++        var t3s: [6]cuda.Function = undefined;
++        var t3_ok = true;
++        for (nuc_top3_syms, &t3s) |sym, *x| {
++            x.* = m.function(sym) catch {
++                t3_ok = false;
++                break;
++            };
++        }
++        if (t3_ok) f.nuc_top3 = .{
++            .top3_chunk = t3s[0],
++            .top3_fin = t3s[1],
++            .top3_merge = t3s[2],
++            .mass_chunk = t3s[3],
++            .mass_fin = t3s[4],
++            .certify = t3s[5],
++        };
+         return f;
+     }
+ 
++    const nuc_top3_syms = [6][:0]const u8{
++        "dsv41_sampling_top3_chunk",
++        "dsv41_sampling_top3_fin",
++        "dsv41_sampling_top3_merge",
++        "dsv41_sampling_top3_mass_chunk",
++        "dsv41_sampling_top3_mass_fin",
++        "dsv41_sampling_top3_certify",
++    };
++
+     const nuc_fast_syms = [5][:0]const u8{
+         "dsv41_sampling_nuc_top_part",
+         "dsv41_sampling_nuc_top_merge",
+@@ -298,6 +334,91 @@ pub const Functions = struct {
+         try cuda.launch.launch(nf.choose_packed, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
++    pub fn top3Local(f: *const Functions, s: cuda.Stream, lg: u64, ld: usize, C: usize, id0: u32, params: u64, gathered: u64, W: usize, n: usize, k: usize, row_idx: u64, n_fail: usize, part3: u64, out3: u64) !void {
++        const t3 = f.nuc_top3 orelse return error.NoNucTop3;
++        const chunks = std.math.divCeil(usize, C, chunk) catch unreachable;
++        const row_stride: usize = 2 * k + 4;
++        {
++            var args: cuda.Args = .{};
++            args.add(lg);
++            args.add(@as(i64, @intCast(ld)));
++            args.add(@as(c_int, @intCast(C)));
++            args.add(@as(c_int, @intCast(chunk)));
++            args.add(@as(c_int, @intCast(id0)));
++            args.add(params);
++            args.add(gathered);
++            args.add(@as(c_int, @intCast(W)));
++            args.add(@as(c_int, @intCast(n)));
++            args.add(@as(c_int, @intCast(k)));
++            args.add(@as(c_int, @intCast(row_stride)));
++            args.add(row_idx);
++            args.add(@as(c_int, @intCast(n_fail)));
++            args.add(part3);
++            try cuda.launch.launch(t3.top3_chunk, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(n_fail), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++        }
++        var args: cuda.Args = .{};
++        args.add(part3);
++        args.add(@as(c_int, @intCast(chunks)));
++        args.add(@as(c_int, @intCast(n_fail)));
++        args.add(out3);
++        try cuda.launch.launch(t3.top3_fin, .{ .grid = .{ .x = @intCast(n_fail), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn top3Merge(f: *const Functions, s: cuda.Stream, gathered3: u64, W: usize, n_fail: usize, global_top3: u64) !void {
++        const t3 = f.nuc_top3 orelse return error.NoNucTop3;
++        var args: cuda.Args = .{};
++        args.add(gathered3);
++        args.add(@as(c_int, @intCast(W)));
++        args.add(@as(c_int, @intCast(n_fail)));
++        args.add(global_top3);
++        try cuda.launch.launch(t3.top3_merge, .{ .grid = .{ .x = @intCast(n_fail), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn top3MassLocal(f: *const Functions, s: cuda.Stream, lg: u64, ld: usize, C: usize, id0: u32, params: u64, gathered: u64, W: usize, n: usize, k: usize, row_idx: u64, n_fail: usize, global_top3: u64, part4: u64, local4: u64) !void {
++        const t3 = f.nuc_top3 orelse return error.NoNucTop3;
++        const chunks = std.math.divCeil(usize, C, chunk) catch unreachable;
++        const row_stride: usize = 2 * k + 4;
++        {
++            var args: cuda.Args = .{};
++            args.add(lg);
++            args.add(@as(i64, @intCast(ld)));
++            args.add(@as(c_int, @intCast(C)));
++            args.add(@as(c_int, @intCast(chunk)));
++            args.add(@as(c_int, @intCast(id0)));
++            args.add(params);
++            args.add(gathered);
++            args.add(@as(c_int, @intCast(W)));
++            args.add(@as(c_int, @intCast(n)));
++            args.add(@as(c_int, @intCast(k)));
++            args.add(@as(c_int, @intCast(row_stride)));
++            args.add(row_idx);
++            args.add(@as(c_int, @intCast(n_fail)));
++            args.add(global_top3);
++            args.add(part4);
++            try cuda.launch.launch(t3.mass_chunk, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(n_fail), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++        }
++        var args: cuda.Args = .{};
++        args.add(part4);
++        args.add(@as(c_int, @intCast(chunks)));
++        args.add(@as(c_int, @intCast(n_fail)));
++        args.add(local4);
++        try cuda.launch.launch(t3.mass_fin, .{ .grid = .{ .x = @intCast(n_fail), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn top3Certify(f: *const Functions, s: cuda.Stream, gathered4: u64, global_top3: u64, W: usize, n_fail: usize, row_idx: u64, params: u64, out_dev: u64, out_status: u64) !void {
++        const t3 = f.nuc_top3 orelse return error.NoNucTop3;
++        var args: cuda.Args = .{};
++        args.add(gathered4);
++        args.add(global_top3);
++        args.add(@as(c_int, @intCast(W)));
++        args.add(@as(c_int, @intCast(n_fail)));
++        args.add(row_idx);
++        args.add(params);
++        args.add(out_dev);
++        args.add(out_status);
++        try cuda.launch.launch(t3.certify, .{ .grid = .{ .x = @intCast(n_fail), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
+     pub fn draftChain(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, k: usize, n: usize, group: usize, S: usize, w1: u64, w2: u64, hid: u64, cw: u64, D: usize, R: usize, has_conf: bool, slots_dev: u64, out_draft: u64, out_conf: u64, out_margin: u64, alpha: f32, beta: f32) !void {
+         const dc = f.draft_chain_fn orelse return error.NoDraftChain;
+         var args: cuda.Args = .{};
+-- 
+2.43.0
+

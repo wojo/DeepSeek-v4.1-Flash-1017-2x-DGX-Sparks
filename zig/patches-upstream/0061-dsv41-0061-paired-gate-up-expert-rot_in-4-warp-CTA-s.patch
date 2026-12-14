@@ -1,0 +1,113 @@
+From 6882e7e42a2a8ba6e1db497395c207a5b677db26 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 08:45:42 +0200
+Subject: [PATCH 61/69] dsv41: 0061 paired gate/up expert rot_in (4-warp CTA,
+ shared x load)
+
+---
+ zig/kernels/cuda/exl3_block/exl3_experts.cu   | 53 +++++++++++++------
+ zig/src/cuda/exl3_block_exl3.zig              |  2 +-
+ .../deepseek_v41/catalog_geometry.zig         |  2 +-
+ 3 files changed, 38 insertions(+), 19 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/exl3_experts.cu b/zig/kernels/cuda/exl3_block/exl3_experts.cu
+index 4512a7a8..bec1eb10 100644
+--- a/zig/kernels/cuda/exl3_block/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_block/exl3_experts.cu
+@@ -95,31 +95,50 @@ template <typename T> __device__ __forceinline__ float to_f(T v);
+ template <> __device__ __forceinline__ float to_f<__nv_bfloat16>(__nv_bfloat16 v) { return __bfloat162float(v); }
+ template <> __device__ __forceinline__ float to_f<half>(half v) { return __half2float(v); }
+ 
+-// Program (member row, 128-block of K, matrix): Xh = fp16((x * suh) @ H) for gate and up of every routed slot.
++// 0061: Paired gate/up expert rot_in (4 warps/CTA, shared x load, bit-identical FWHT128 for out0 and out1).
+ template <typename TIN>
+-__global__ void rot_in_kernel(const TIN* __restrict__ x, int x_stride, const int* __restrict__ pick,
++__global__ void __launch_bounds__(128) rot_in_kernel(const TIN* __restrict__ x, int x_stride, const int* __restrict__ pick,
+                               const half* __restrict__ suh0, const half* __restrict__ suh1, half* __restrict__ out0,
+                               half* __restrict__ out1, int K, int slots, int E) {
+-    const int p = blockIdx.x, blk = blockIdx.y, mat = blockIdx.z;
+-    const int row = p / slots;
++    const int p = blockIdx.x;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int blk = blockIdx.y * 4 + warp;
++    if (blk * 128 >= K) return;
+     const int e = pick[p];
+     if (e < 0 || e >= E) return;
+-    const int lane = threadIdx.x;
+-    const half* suh = (mat ? suh1 : suh0) + (size_t)e * K + blk * 128 + 4 * lane;
+-    const TIN* xr = x + (size_t)row * x_stride + blk * 128 + 4 * lane;
+-    const uint2 xv = __ldg(reinterpret_cast<const uint2*>(xr));
+-    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh));
++    const int row = p / slots;
++    const int col = blk * 128 + 4 * lane;
++    const uint2 xv = __ldg(reinterpret_cast<const uint2*>(x + (size_t)row * x_stride + col));
+     const TIN* xp = reinterpret_cast<const TIN*>(&xv);
+-    const half* sp = reinterpret_cast<const half*>(&sv);
+-    float v[4];
++    float xf[4];
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) v[j] = to_f<TIN>(xp[j]) * __half2float(sp[j]);
+-    fwht128(v, lane);
+-    half* o = (mat ? out1 : out0) + (size_t)p * K + blk * 128 + 4 * lane;
+-    half ob[4];
++    for (int j = 0; j < 4; ++j) xf[j] = to_f<TIN>(xp[j]);
++
++    {
++        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh0 + (size_t)e * K + col));
++        const half* sp = reinterpret_cast<const half*>(&sv);
++        float v[4];
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) ob[j] = __float2half_rn(v[j] * HAD_SCALE);
+-    *reinterpret_cast<uint2*>(o) = *reinterpret_cast<const uint2*>(ob);
++        for (int j = 0; j < 4; ++j) v[j] = xf[j] * __half2float(sp[j]);
++        fwht128(v, lane);
++        half ob[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) ob[j] = __float2half_rn(v[j] * HAD_SCALE);
++        *reinterpret_cast<uint2*>(out0 + (size_t)p * K + col) = *reinterpret_cast<const uint2*>(ob);
++    }
++    {
++        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh1 + (size_t)e * K + col));
++        const half* sp = reinterpret_cast<const half*>(&sv);
++        float v[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) v[j] = xf[j] * __half2float(sp[j]);
++        fwht128(v, lane);
++        half ob[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) ob[j] = __float2half_rn(v[j] * HAD_SCALE);
++        *reinterpret_cast<uint2*>(out1 + (size_t)p * K + col) = *reinterpret_cast<const uint2*>(ob);
++    }
+ }
+ 
+ __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index b0ffeb16..9fb63a2b 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -384,7 +384,7 @@ pub const Ops = struct {
+         a.add(int(x_stride));
+         for ([_]u64{ pick, suh0, suh1, out0, out1 }) |v| a.add(v);
+         for ([_]usize{ K, slots, E }) |v| a.add(int(v));
+-        try go(o.f.rot_in[@backingInt(input)], o.s, .{ rows * slots, K / 128, 2 }, 32, 0, false, &a);
++        try go(o.f.rot_in[@backingInt(input)], o.s, .{ rows * slots, (K / 128 + 3) / 4, 1 }, 128, 0, false, &a);
+     }
+ 
+     /// Independent grouping/rotation CTAs share a launch, with no inter-CTA handoff. Invalid picks leave Xh untouched.
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 65b7160b..f299eb1b 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -67,7 +67,7 @@ pub fn experts(f: dk.exl3.Functions) void {
+     for (f.dequant) |fun| note(fun, 32, 0, 1);
+     note(f.group, 1024, 49152, 1);
+     note(f.group_rot, 1024, 0, 1);
+-    for (f.rot_in) |fun| note(fun, 32, 0, 1);
++    for (f.rot_in) |fun| note(fun, 128, 0, 1);
+     note(f.gateup_epilogue, 32, 0, 1);
+     note(f.down_epilogue, 32, 0, 1);
+     note(f.combine, 256, 0, 1);
+-- 
+2.43.0
+

@@ -1,0 +1,112 @@
+From 5d3b91a99bc16100ca505d08576dc31ddf5bc193 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 09:45:00 +0200
+Subject: [PATCH 68/69] dsv41: 0068 codex r2 fixes (nuc64_merge_v2 ABI + inside
+ fast-path, env_startup_test R=9, finite tail scales)
+
+---
+ zig/kernels/cuda/deepseek_v41/sampling.cu          |  6 ++++--
+ zig/src/families/deepseek_v41/draft/dspark.zig     | 12 +++++++++++-
+ zig/src/families/deepseek_v41/env_startup_test.zig |  5 +++--
+ zig/src/families/deepseek_v41/sampling_kernels.zig |  2 +-
+ zig/src/families/deepseek_v41/serve_engine.zig     |  2 ++
+ 5 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index 38b1e27a..2ca2653b 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -3256,7 +3256,7 @@ dsv41_ds_nuc64_fin(const dsv41_sampling_gpu::DsNucRecord* __restrict__ part, int
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128)
+-dsv41_ds_nuc64_merge(const dsv41_sampling_gpu::DsNucRecord* __restrict__ gathered, int W, int S, int width, int step_i,
++dsv41_ds_nuc64_merge_v2(const dsv41_sampling_gpu::DsNucRecord* __restrict__ gathered, int W, int S, int width, int step_i,
+                      const long long* __restrict__ row_pos,
+                      const dsv41_sampling_gpu::FullSlotParam* __restrict__ sparams,
+                      double gamma,
+@@ -3435,7 +3435,9 @@ dsv41_ds_nuc64_merge(const dsv41_sampling_gpu::DsNucRecord* __restrict__ gathere
+     if (keep < 0) {
+         const bool do_soft = (gamma > 0.0 && s_ok_init && s_cut != 0ull && s_cert >= 1 &&
+                               isfinite(s_cum) && s_cum >= 0.0 && s_cum < pr.top_p && pr.top_p < 1.0);
+-        if (!do_soft) {
++        // Fast-path: if soft fallback is off OR both unrestricted winners are already inside the certified prefix,
++        // a nonpositive outside penalty cannot change Top-1, Top-2, or margin.
++        if (!do_soft || (s_r0_h && s_r0_k >= s_cut && s_r1_h && s_r1_k >= s_cut)) {
+             if (tid == 0) {
+                 const int tok = s_r0_h ? (int)(0xFFFFFFFFull - (s_r0_k & 0xFFFFFFFFull)) : 0;
+                 out_tok[(long long)s * width + step_i] = tok;
+diff --git a/zig/src/families/deepseek_v41/draft/dspark.zig b/zig/src/families/deepseek_v41/draft/dspark.zig
+index 667204bd..56fe9f99 100644
+--- a/zig/src/families/deepseek_v41/draft/dspark.zig
++++ b/zig/src/families/deepseek_v41/draft/dspark.zig
+@@ -163,7 +163,17 @@ pub fn proposalCalibration() ProposalCal {
+     const at: f64 = env.read(f64, "TF_DSV41_DRAFT_ALPHA_TAIL", a) catch a;
+     const bt: f64 = env.read(f64, "TF_DSV41_DRAFT_BETA_TAIL", b) catch b;
+     const tp: f64 = env.read(f64, "TF_DSV41_DRAFT_TOPP", 0.0) catch 0.0;
+-    const c: ProposalCal = .{ .alpha = @floatCast(a), .beta = @floatCast(b), .alpha_tail = @floatCast(at), .beta_tail = @floatCast(bt), .top_p = tp };
++    const a_f: f32 = @floatCast(a);
++    const b_f: f32 = @floatCast(b);
++    const at_f: f32 = @floatCast(at);
++    const bt_f: f32 = @floatCast(bt);
++    const c: ProposalCal = .{
++        .alpha = if (std.math.isFinite(a_f) and a_f > 0.0) a_f else 1.0,
++        .beta = if (std.math.isFinite(b_f) and b_f >= 0.0) b_f else 1.0,
++        .alpha_tail = if (std.math.isFinite(at_f) and at_f > 0.0) at_f else 1.0,
++        .beta_tail = if (std.math.isFinite(bt_f) and bt_f >= 0.0) bt_f else 1.0,
++        .top_p = tp,
++    };
+     prop_cal_cached = c;
+     return c;
+ }
+diff --git a/zig/src/families/deepseek_v41/env_startup_test.zig b/zig/src/families/deepseek_v41/env_startup_test.zig
+index 1570300f..7fc1d918 100644
+--- a/zig/src/families/deepseek_v41/env_startup_test.zig
++++ b/zig/src/families/deepseek_v41/env_startup_test.zig
+@@ -284,14 +284,15 @@ test "DeepSeek strict env: actual rows-cap reader accepts all existing buckets"
+     defer _ = env.unsetenv(name);
+     _ = env.unsetenv(name);
+     try t.expectEqual(@as(u32, 16), try batch.capFromEnv());
+-    for ([_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32, 48, 64 }) |rows| {
++    for (@import("rowtab.zig").buckets) |rows_u| {
++        const rows: u32 = @intCast(rows_u);
+         var buf: [16]u8 = undefined;
+         const raw = try std.fmt.bufPrint(&buf, "{d}", .{rows});
+         buf[raw.len] = 0;
+         _ = env.setenv(name, buf[0..raw.len :0], 1);
+         try t.expectEqual(rows, try batch.capFromEnv());
+     }
+-    for ([_][:0]const u8{ "0", "9", "63", "65", "bad" }) |raw| {
++    for ([_][:0]const u8{ "0", "11", "63", "65", "bad" }) |raw| {
+         _ = env.setenv(name, raw, 1);
+         try t.expectError(error.InvalidEnvironment, batch.capFromEnv());
+     }
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 3f8e5bca..2cd2844c 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -294,7 +294,7 @@ pub const Functions = struct {
+     const full_nuc_syms = [3][:0]const u8{
+         "dsv41_ds_nuc64_chunk",
+         "dsv41_ds_nuc64_fin",
+-        "dsv41_ds_nuc64_merge",
++        "dsv41_ds_nuc64_merge_v2",
+     };
+ 
+     const emc_syms = [5][:0]const u8{
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 8492cd9f..e5175998 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -232,6 +232,8 @@ pub const Served = struct {
+             "TF_DSV41_NUCLEUS",
+             "TF_DSV41_NUC_COMPACT",
+             "TF_DSV41_DS_NUC_GAMMA",
++            "TF_DSV41_DRAFT_ALPHA_TAIL",
++            "TF_DSV41_DRAFT_BETA_TAIL",
+             "TF_DSV41_KV_SPLIT",
+             "TF_DSV41_KV_SPLIT_COMPACT",
+             "TF_DSV41_KV_SPLIT_DEDUP",
+-- 
+2.43.0
+

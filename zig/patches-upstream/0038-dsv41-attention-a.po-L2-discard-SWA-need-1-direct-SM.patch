@@ -1,0 +1,473 @@
+From a565fc475bcdcdd6ce664b11330f3ce90b35f104 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:40:49 +0200
+Subject: [PATCH 38/43] dsv41: attention a.po L2 discard, SWA need==1 direct
+ SMEM merge, and fused merge_cols->wo_a.xh
+
+---
+ zig/kernels/cuda/deepseek_v41/attn_cuda.cu    |   6 +
+ zig/kernels/cuda/deepseek_v41/attn_split.cuh  | 160 ++++++++++++++++--
+ zig/src/families/deepseek_v41/block.zig       |  11 ++
+ zig/src/families/deepseek_v41/block_attn.zig  |  42 ++++-
+ zig/src/families/deepseek_v41/dspark_emit.zig |  34 +++-
+ .../deepseek_v41/kernels_replay_ops.zig       |  41 ++++-
+ .../families/deepseek_v41/kernels_shapes.zig  |   7 +-
+ 7 files changed, 271 insertions(+), 30 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+index b1a1fb3e..e9f0d2e1 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -42,7 +42,13 @@ struct Args {
+     int* ticket;                                  // [R, ceil(H / 16)] (self-cleaning)
+     int R, H, ring, has_comp;
+     int qrope;                                    // split_kernel: q arrives un-rotated, RoPE'd as it loads
++    int flags;                                    // bit 0: a.po L2 discard; bit 1: SWA need==1 direct SMEM merge
++    half* woa_xh;                                 // fused merge->wo_a.xh [g][R][hpg][512] fp16 (null: write bf16 out)
++    const half* woa_suh[8];                       // per-group wo_a.{gi}.suh [hpg * 512] fp16
++    int woa_hpg;                                  // heads per wo_a group (H / g)
++    int _pad_end;
+ };
++static_assert(sizeof(Args) == 320, "dsv41_attn::Args ABI");
+ 
+ __device__ __forceinline__ float ex2(float x) {
+     float y;
+diff --git a/zig/kernels/cuda/deepseek_v41/attn_split.cuh b/zig/kernels/cuda/deepseek_v41/attn_split.cuh
+index 0c2fff22..fe73578f 100644
+--- a/zig/kernels/cuda/deepseek_v41/attn_split.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_split.cuh
+@@ -140,10 +140,113 @@ __device__ __forceinline__ void stage_piece(uint32_t base, int region, int key,
+     }
+ }
+ 
++__device__ __forceinline__ void attn_fwht128(float (&v)[4], int lane) {
++    float a = __fadd_rn(v[0], v[1]), b = __fsub_rn(v[0], v[1]), c = __fadd_rn(v[2], v[3]), d = __fsub_rn(v[2], v[3]);
++    v[0] = __fadd_rn(a, c); v[1] = __fadd_rn(b, d); v[2] = __fsub_rn(a, c); v[3] = __fsub_rn(b, d);
++#pragma unroll
++    for (int m = 1; m < 32; m <<= 1) {
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            float o = __shfl_xor_sync(0xffffffffu, v[j], m);
++            v[j] = (lane & m) ? __fsub_rn(o, v[j]) : __fadd_rn(v[j], o);
++        }
++    }
++}
++
++template <bool PART>
++__device__ __forceinline__ void emit_merged_4(const Args& a, const float* csr, int r, int h, int d,
++                                              const float (&x)[4], int lane) {
++    const int H = a.H, R = a.R;
++    __nv_bfloat16 bv[4];
++    uint16_t ob[4];
++#pragma unroll
++    for (int i = 0; i < 4; i += 2) {                         // pair (d + i, d + i + 1): GPT-J, inverse
++        const int p = (d + i) >> 1;
++        const float c = p >= 224 ? csr[p - 224] : 1.f, s = p >= 224 ? csr[32 + p - 224] : 0.f;
++        const float ne = __fmaf_rn(x[i], c, __fmul_rn(x[i + 1], s));
++        const float no = __fmaf_rn(x[i + 1], c, -__fmul_rn(x[i], s));
++        bv[i] = __float2bfloat16_rn(ne);
++        bv[i + 1] = __float2bfloat16_rn(no);
++        ob[i] = *reinterpret_cast<const uint16_t*>(&bv[i]);
++        ob[i + 1] = *reinterpret_cast<const uint16_t*>(&bv[i + 1]);
++    }
++    if (a.woa_xh != nullptr) {
++        const int hpg = a.woa_hpg;
++        const int gi = h / hpg;
++        const int lh = h - gi * hpg;
++        float v[4];
++        if (!PART || h < H) {
++            const half* suh = a.woa_suh[gi] + static_cast<long long>(lh) * D + d;
++            const half2 s01 = *reinterpret_cast<const half2*>(suh);
++            const half2 s23 = *reinterpret_cast<const half2*>(suh + 2);
++            v[0] = __fmul_rn(__bfloat162float(bv[0]), __low2float(s01));
++            v[1] = __fmul_rn(__bfloat162float(bv[1]), __high2float(s01));
++            v[2] = __fmul_rn(__bfloat162float(bv[2]), __low2float(s23));
++            v[3] = __fmul_rn(__bfloat162float(bv[3]), __high2float(s23));
++        } else {
++            v[0] = v[1] = v[2] = v[3] = 0.f;
++        }
++        attn_fwht128(v, lane);
++        if (!PART || h < H) {
++            constexpr float HAD = 0.08838834764831845f;
++            const half2 h01 = __halves2half2(__float2half_rn(__fmul_rn(v[0], HAD)), __float2half_rn(__fmul_rn(v[1], HAD)));
++            const half2 h23 = __halves2half2(__float2half_rn(__fmul_rn(v[2], HAD)), __float2half_rn(__fmul_rn(v[3], HAD)));
++            half2* dst = reinterpret_cast<half2*>(a.woa_xh + ((static_cast<long long>(gi) * R + r) * hpg + lh) * D + d);
++            dst[0] = h01;
++            dst[1] = h23;
++        }
++    } else {
++        uint2 w;
++        w.x = ob[0] | (static_cast<uint32_t>(ob[1]) << 16);
++        w.y = ob[2] | (static_cast<uint32_t>(ob[3]) << 16);
++        if (!PART || h < H) *reinterpret_cast<uint2*>(a.out + (static_cast<long long>(r) * H + h) * D + d) = w;
++    }
++}
++
++// Single-chunk direct SMEM merge for SWA-only (need == 1): bypasses a.po/pm/pl global traffic, threadfence & ticket atomics.
++template <bool ROWS, int NC, bool PART>
++__device__ void merge_direct_swa(const Args& a, uint8_t* sm, const float* so, const float* ml, int r, int hb, int c0) {
++    const int tid = threadIdx.x, lane = tid & 31, H = a.H;
++    float* fb = reinterpret_cast<float*>(sm + 32768);            // [16] bb, [16] af, [16] fd (safe: <= SM_MISC)
++    float* fa = fb + BMQ;
++    float* fd = fa + BMQ;
++    if (tid < BMQ) {
++        const int h = hb * BMQ + tid;
++        const float cm = ml[tid], cl = ml[BMQ + tid];
++        const bool act = cl > 0.f;
++        const float nm = act ? fmaxf(-INFINITY, cm) : -INFINITY;
++        const float bb = act ? texp(__fsub_rn(cm, nm)) : 0.f;
++        const float l = __fmul_rn(bb, cl);
++        const float m = nm;
++        const float sink = PART && h >= H ? -INFINITY : a.sink[h];
++        const float top = fmaxf(m, sink);
++        const float af = m == -INFINITY ? 0.f : texp(__fsub_rn(m, top));
++        const float e = sink == -INFINITY ? 0.f : texp(__fsub_rn(sink, top));
++        fb[tid] = bb;
++        fa[tid] = af;
++        fd[tid] = __fmaf_rn(l, af, e);
++    }
++    __syncthreads();
++    const float* csr = a.cs + static_cast<long long>(row_pos<ROWS>(a, r)) * a.csst;
++    constexpr int UB = BMQ * (NC / 4) / NT;
++#pragma unroll
++    for (int ub = 0; ub < UB; ++ub) {
++        const int u = tid + ub * NT, hl = u / (NC / 4), dloc = (u % (NC / 4)) * 4, d = c0 + dloc, h = hb * BMQ + hl;
++        const float4 v = *reinterpret_cast<const float4*>(so + hl * NC + dloc);
++        const float bb = fb[hl], af = fa[hl], den = fd[hl];
++        float x[4];
++        x[0] = div_full(__fmul_rn(__fmul_rn(v.x, bb), af), den);
++        x[1] = div_full(__fmul_rn(__fmul_rn(v.y, bb), af), den);
++        x[2] = div_full(__fmul_rn(__fmul_rn(v.z, bb), af), den);
++        x[3] = div_full(__fmul_rn(__fmul_rn(v.w, bb), af), den);
++        emit_merged_4<PART>(a, csr, r, h, d, x, lane);
++    }
++}
++
+ // the merge of columns [c0, c0 + NC) of (row r, head tile hb): attn_kernel's merge per element, loads first
+ template <bool ROWS, int NC, bool PART>
+ __device__ void merge_cols(const Args& a, uint8_t* sm, int smt, int r, int hb, int c0) {
+-    const int tid = threadIdx.x, H = a.H, R = a.R, HS = PART ? whole_heads(H) : H;
++    const int tid = threadIdx.x, lane = tid & 31, H = a.H, R = a.R, HS = PART ? whole_heads(H) : H;
+     float* ca = reinterpret_cast<float*>(sm + smt);              // [5][16] a, [5][16] b, [16] af, [16] den
+     float* cb = ca + NCH * BMQ;
+     float* fa = cb + NCH * BMQ;
+@@ -202,6 +305,19 @@ __device__ void merge_cols(const Args& a, uint8_t* sm, int smt, int r, int hb, i
+         fd[tid] = __fmaf_rn(l, af, e);
+     }
+     __syncthreads();
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    if ((a.flags & 1) && (reinterpret_cast<uintptr_t>(a.po) & 127u) == 0u) {
++        constexpr int LINES = BMQ * (NC / 32);
++        for (int c = 0; c < NCH; ++c) {
++            if (!cw[c]) continue;
++            for (int li = tid; li < LINES; li += NT) {
++                const int hl = li / (NC / 32), cl = li % (NC / 32);
++                const float* p = a.po + ((static_cast<long long>(c) * R + r) * HS + hb * BMQ + hl) * D + c0 + cl * 32;
++                asm volatile("discard.global.L2 [%0], 128;" :: "l"(p) : "memory");
++            }
++        }
++    }
++#endif
+     const float* csr = a.cs + static_cast<long long>(row_pos<ROWS>(a, r)) * a.csst;
+ #pragma unroll
+     for (int ub = 0; ub < UB; ++ub) {
+@@ -219,21 +335,7 @@ __device__ void merge_cols(const Args& a, uint8_t* sm, int smt, int r, int hb, i
+         float x[4];
+ #pragma unroll
+         for (int i = 0; i < 4; ++i) x[i] = div_full(__fmul_rn(o[i], fa[hl]), fd[hl]);
+-        uint16_t ob[4];
+-#pragma unroll
+-        for (int i = 0; i < 4; i += 2) {                         // pair (d + i, d + i + 1): GPT-J, inverse
+-            const int p = (d + i) >> 1;
+-            const float c = p >= 224 ? csr[p - 224] : 1.f, s = p >= 224 ? csr[32 + p - 224] : 0.f;
+-            const float ne = __fmaf_rn(x[i], c, __fmul_rn(x[i + 1], s));
+-            const float no = __fmaf_rn(x[i + 1], c, -__fmul_rn(x[i], s));
+-            const __nv_bfloat16 b0 = __float2bfloat16_rn(ne), b1 = __float2bfloat16_rn(no);
+-            ob[i] = *reinterpret_cast<const uint16_t*>(&b0);
+-            ob[i + 1] = *reinterpret_cast<const uint16_t*>(&b1);
+-        }
+-        uint2 w;
+-        w.x = ob[0] | (static_cast<uint32_t>(ob[1]) << 16);
+-        w.y = ob[2] | (static_cast<uint32_t>(ob[3]) << 16);
+-        if (!PART || h < H) *reinterpret_cast<uint2*>(a.out + (static_cast<long long>(r) * H + h) * D + d) = w;
++        emit_merged_4<PART>(a, csr, r, h, d, x, lane);
+     }
+ }
+ 
+@@ -500,6 +602,19 @@ __device__ __forceinline__ void split2_body(const Args& a, uint8_t* sm) {
+             }
+         }
+     }
++    if ((a.flags & 2) && !(a.has_comp && a.cnt[r] > 0)) {
++        __syncthreads();
++        float* so = reinterpret_cast<float*>(sm);
++#pragma unroll
++        for (int j = 0; j < G::J; ++j) {
++            const int nl = 64 * j + 8 * warp + 2 * t;
++            *reinterpret_cast<float2*>(so + g * G::W + nl) = make_float2(acc[j][0], acc[j][1]);
++            *reinterpret_cast<float2*>(so + (g + 8) * G::W + nl) = make_float2(acc[j][2], acc[j][3]);
++        }
++        __syncthreads();
++        merge_direct_swa<ROWS, G::W, PART>(a, sm, so, reinterpret_cast<const float*>(sm + G::SM_MISC), r, hb, G::W * k);
++        return;
++    }
+     const long long pbase = (static_cast<long long>(c) * R + r) * HS + hb * BMQ;
+ #pragma unroll
+     for (int j = 0; j < G::J; ++j) {
+@@ -828,6 +943,19 @@ __global__ void __launch_bounds__(NT, 1) split_kernel(Args a) {
+             }
+         }
+     }
++    if ((a.flags & 2) && !(a.has_comp && a.cnt[r] > 0)) {
++        __syncthreads();
++        float* so = reinterpret_cast<float*>(sm);
++#pragma unroll
++        for (int j = 0; j < G::J; ++j) {
++            const int nl = 64 * j + 8 * warp + 2 * t;
++            *reinterpret_cast<float2*>(so + g * G::W + nl) = make_float2(acc[j][0], acc[j][1]);
++            *reinterpret_cast<float2*>(so + (g + 8) * G::W + nl) = make_float2(acc[j][2], acc[j][3]);
++        }
++        __syncthreads();
++        merge_direct_swa<ROWS, G::W, PART>(a, sm, so, reinterpret_cast<const float*>(sm + G::SM_MISC), r, hb, G::W * k);
++        return;
++    }
+     const long long pbase = (static_cast<long long>(c) * R + r) * HS + hb * BMQ;
+ #pragma unroll
+     for (int j = 0; j < G::J; ++j) {
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 638bd12c..d993e956 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -388,6 +388,17 @@ pub const Emitter = struct {
+         return e.fusedEx(tag, ps, null, null, pre_xh);
+     }
+ 
++    pub fn fusedPreRotatedRotOut(e: *Emitter, tag: []const u8, ps: []const Proj, pre_xh: Arg, rot_suh: Arg) !void {
++        return e.fusedEx(tag, ps, null, rot_suh, pre_xh);
++    }
++
++    pub fn attnFuseWoaEnabled() bool {
++        const raw = std.c.getenv("TF_DSV41_ATTN_FUSE_WOA") orelse return true;
++        const s = std.mem.span(raw);
++        if (s.len == 0) return true;
++        return !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off"));
++    }
++
+     fn fusedEx(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm, rot_suh_opt: ?Arg, pre_xh_opt: ?Arg) !void {
+         if (e.o.format == .release_fp8) {
+             if (norm != null) return error.ReleaseRefusesR1; // RMS_FOLD is part of r1, which the release path refuses
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 42fe7b1a..8b73e11b 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -335,20 +335,42 @@ pub fn attention(e: *Emitter, L: u32) !void {
+         try e.buf("s.attn.po", .{}, .f32, &.{rows_scr * 512}),               try e.buf("s.attn.pm", .{}, .f32, &.{rows_scr}), try e.buf("s.attn.pl", .{}, .f32, &.{rows_scr}), o,                 try e.buf("s.attn.ticket", .{}, .i32, &.{e.ticketLen()}), .{ .i = 2 * @as(i64, e.cfg.window) },              .{ .i = apg.psh },
+         .{ .i = 0 },                                                         .{ .i = 4 },
+     });
++    // o: wo_a's groups over the heads' columns; check if we can fuse merge_cols -> L.o.xh directly
++    const g: usize = try e.rankGroups();
++    const gk: i64 = @divExact(H * hd, @as(i64, @intCast(g)));
++    const wob_w = try e.fmt("L{d}.attn.wo_b", .{L});
++    const wob_k: i64 = @as(i64, @intCast(g)) * e.cfg.o_lora;
++    var woa_all_exl3 = e.o.r1 and e.o.format != .release_fp8 and !e.w.plain(wob_w) and block.Emitter.attnFuseWoaEnabled() and g <= 8 and @rem(H, @as(i64, @intCast(g))) == 0;
++    if (woa_all_exl3) {
++        for (0..g) |i| {
++            const wn = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i });
++            if (e.w.plain(wn)) {
++                woa_all_exl3 = false;
++                break;
++            }
++        }
++    }
++    const o_xh: ?Arg = if (woa_all_exl3) try e.buf("L.o.xh", .{}, .f16, &.{n * H * hd}) else null;
+     if (e.o.r1) {
+-        // ATTN_SPLIT 4 (a cluster of 4 a chunk up to ATTN_SPLIT_ROWS = 2 rows, 1 above) and ATTN_ROPE
++        // ATTN_SPLIT + ATTN_ROPE (+ optional fused merge_cols -> wo_a.xh)
+         const last = &e.out.items[e.out.items.len - 1];
+-        const more = try e.a.alloc(calls.Named, last.args.len + 2);
++        const extra: usize = if (o_xh != null) 5 else 2;
++        const more = try e.a.alloc(calls.Named, last.args.len + extra);
+         @memcpy(more[0..last.args.len], last.args);
+         more[last.args.len] = .{ .arg = .{ .i = block.Emitter.attnSplitFor(n, ratio == 0) } };
+         more[last.args.len + 1] = .{ .arg = .{ .i = 1 } };
++        if (o_xh) |xh| {
++            const suh_list = try e.a.alloc(Arg, g);
++            for (0..g) |i| {
++                const wn = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i });
++                suh_list[i] = try e.weight("{s}.suh", .{wn}, .f16, &.{gk});
++            }
++            more[last.args.len + 2] = .{ .arg = xh };
++            more[last.args.len + 3] = .{ .arg = .{ .list = suh_list } };
++            more[last.args.len + 4] = .{ .arg = .{ .i = @divExact(H, @as(i64, @intCast(g))) } };
++        }
+         last.args = more;
+     } else if (e.o.r1_sig) try e.appendLast(&.{ .{ .i = 0 }, .{ .i = 0 } });
+-    // o: wo_a's groups over the heads' columns, fused directly into wo_b.xh (skips L.oa + wo_b seg_rot_in)
+-    const g: usize = try e.rankGroups();
+-    const gk: i64 = @divExact(H * hd, @as(i64, @intCast(g)));
+-    const wob_w = try e.fmt("L{d}.attn.wo_b", .{L});
+-    const wob_k: i64 = @as(i64, @intCast(g)) * e.cfg.o_lora;
+     if (e.o.format != .release_fp8 and !e.w.plain(wob_w)) {
+         const wob_xh = try e.buf("L.wo_b.xh", .{}, .f16, &.{ n, wob_k });
+         var po: [8]Proj = undefined;
+@@ -361,7 +383,11 @@ pub fn attention(e: *Emitter, L: u32) !void {
+             .n = e.cfg.o_lora,
+         };
+         const wob_suh = try e.weight("{s}.suh", .{wob_w}, .f16, &.{wob_k});
+-        try e.fusedRotOut("o", po[0..g], wob_suh);
++        if (o_xh) |xh| {
++            try e.fusedPreRotatedRotOut("o", po[0..g], xh, wob_suh);
++        } else {
++            try e.fusedRotOut("o", po[0..g], wob_suh);
++        }
+         try e.fusedPreRotated("wo_b", &.{.{ .w = wob_w, .x = wob_xh, .y = try e.buf("L.part", .{}, .bf16, &.{ n, D }), .k = g * e.cfg.o_lora, .n = @intCast(D) }}, wob_xh);
+     } else {
+         const oa = try e.buf("L.oa", .{}, .bf16, &.{ n, wob_k });
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index 09c92ae8..6e6eccc1 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -272,13 +272,35 @@ const Ds = struct {
+             .{ .i = 0 },                                              .{ .i = 0 },
+             .{ .i = 4 },
+         });
+-        // `r1`: split kernel + fused ATTN_ROPE on q (eliminates widen + Triton _rope)
+-        if (e.o.r1) try d.appendArgs(&.{ .{ .i = E.draftAttnSplit(n) }, .{ .i = 1 } }) else if (e.o.r1_sig) try d.appendArgs(&.{ .{ .i = 0 }, .{ .i = 0 } });
+-        // o: wo_a's groups over the heads' columns, fused directly into wo_b.xh (skips L.oa + wo_b seg_rot_in)
++        // o: wo_a's groups over the heads' columns; fuse merge_cols -> L.o.xh directly when r1 EXL3
+         const g: usize = try e.rankGroups();
+         const gk: i64 = @divExact(H * hd, @as(i64, @intCast(g)));
+         const wob_w = try e.fmt("L{d}.attn.wo_b", .{L});
+         const wob_k: i64 = @as(i64, @intCast(g)) * cf.o_lora;
++        var woa_all_exl3 = e.o.r1 and e.o.format != .release_fp8 and !e.w.plain(wob_w) and E.attnFuseWoaEnabled() and g <= 8 and @rem(H, @as(i64, @intCast(g))) == 0;
++        if (woa_all_exl3) {
++            for (0..g) |i| {
++                const wn = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i });
++                if (e.w.plain(wn)) {
++                    woa_all_exl3 = false;
++                    break;
++                }
++            }
++        }
++        const o_xh: ?Arg = if (woa_all_exl3) try e.buf("L.o.xh", .{}, .f16, &.{n * H * hd}) else null;
++        // `r1`: split kernel + fused ATTN_ROPE on q (+ optional fused merge_cols -> wo_a.xh)
++        if (e.o.r1) {
++            if (o_xh) |xh| {
++                const suh_list = try e.a.alloc(Arg, g);
++                for (0..g) |i| {
++                    const wn = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i });
++                    suh_list[i] = try e.weight("{s}.suh", .{wn}, .f16, &.{gk});
++                }
++                try d.appendArgs(&.{ .{ .i = E.draftAttnSplit(n) }, .{ .i = 1 }, xh, .{ .list = suh_list }, .{ .i = @divExact(H, @as(i64, @intCast(g))) } });
++            } else {
++                try d.appendArgs(&.{ .{ .i = E.draftAttnSplit(n) }, .{ .i = 1 } });
++            }
++        } else if (e.o.r1_sig) try d.appendArgs(&.{ .{ .i = 0 }, .{ .i = 0 } });
+         if (e.o.format != .release_fp8 and !e.w.plain(wob_w)) {
+             const wob_xh = try e.buf("L.wo_b.xh", .{}, .f16, &.{ n, wob_k });
+             var po: [8]E.Proj = undefined;
+@@ -291,7 +313,11 @@ const Ds = struct {
+                 .n = cf.o_lora,
+             };
+             const wob_suh = try e.weight("{s}.suh", .{wob_w}, .f16, &.{wob_k});
+-            try e.fusedRotOut("o", po[0..g], wob_suh);
++            if (o_xh) |xh| {
++                try e.fusedPreRotatedRotOut("o", po[0..g], xh, wob_suh);
++            } else {
++                try e.fusedRotOut("o", po[0..g], wob_suh);
++            }
+             try e.fusedPreRotated("wo_b", &.{.{ .w = wob_w, .x = wob_xh, .y = try e.buf("L.part", .{}, if (e.o.r1) .bf16 else .f32, &.{ n, D }), .k = g * cf.o_lora, .n = @intCast(D) }}, wob_xh);
+         } else {
+             const oa = try e.buf("L.oa", .{}, .bf16, &.{ n, wob_k });
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index ac52c28e..9198f9b5 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -1,8 +1,24 @@
+ //! Replays the other kernels' extension calls: attention, top-k, mHC, router, prefill dense GEMM and L2 prefetch.
+ 
++const std = @import("std");
+ const ops = @import("kernels_ops.zig");
+ const replay = @import("kernels_replay.zig");
+ 
++fn envBoolDefault(name: [*:0]const u8, default: bool) bool {
++    const raw = std.c.getenv(name) orelse return default;
++    const s = std.mem.span(raw);
++    if (s.len == 0) return default;
++    if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off")) return false;
++    return true;
++}
++
++fn attnOptFlags() c_int {
++    var f: c_int = 0;
++    if (envBoolDefault("TF_DSV41_ATTN_PO_DISCARD", true)) f |= 1;
++    if (envBoolDefault("TF_DSV41_ATTN_SWA_DIRECT", true)) f |= 2;
++    return f;
++}
++
+ const Call = replay.Call;
+ const Tensor = replay.Tensor;
+ const Arg = replay.Arg;
+@@ -23,7 +39,7 @@ fn stride0(t: Tensor) i64 {
+ // tf_dsv41_attn_cuda_v1 (csa2/attn_cuda.cpp): attn and topk as dsv41_attn_run_cuda / dsv41_topk_run_cuda fill Args
+ pub fn attnExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
+     if (is(func, "attn")) {
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "q", "cv", "csc", "tok", "cnt", "sv", "ssc", "lo", "hi", "pos", "sl", "pt", "sink", "cs", "po", "pm", "pl", "out", "ticket", "ring", "psh", "pts", "kw", "split", "qrope" } };
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "q", "cv", "csc", "tok", "cnt", "sv", "ssc", "lo", "hi", "pos", "sl", "pt", "sink", "cs", "po", "pm", "pl", "out", "ticket", "ring", "psh", "pts", "kw", "split", "qrope", "woa_xh", "woa_suh", "woa_hpg" } };
+         const q = try c.tensor(0);
+         const cv = try c.tensor(1);
+         const csc = try c.tensor(2);
+@@ -76,6 +92,29 @@ pub fn attnExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const
+             else => return error.WrongArgument,
+         } else 0;
+         b.qrope = @intFromBool(qrope != 0 and split > 0);
++        if (split > 0) {
++            b.flags = attnOptFlags();
++            if (try c.opt(25)) |v| {
++                const xh_t = switch (v) {
++                    .tensor => |t| t,
++                    else => return error.WrongArgument,
++                };
++                const suh_list = switch ((try c.opt(26)) orelse return error.WrongArgument) {
++                    .list => |l| l,
++                    else => return error.WrongArgument,
++                };
++                const hpg: c_int = @intCast(try c.int(27));
++                if (suh_list.len == 0 or suh_list.len > 8 or hpg <= 0) return error.WrongArgument;
++                b.woa_xh = tp(xh_t);
++                b.woa_hpg = hpg;
++                for (suh_list, 0..) |item, i| {
++                    b.woa_suh[i] = switch (item) {
++                        .tensor => |t| tp(t),
++                        else => return error.WrongArgument,
++                    };
++                }
++            }
++        }
+         try o.attention(b, try c.u(22), numel(sl) > 0, numel(hi) > 0, split);
+         return true;
+     }
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 8bdc77b6..913593bb 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -46,10 +46,15 @@ pub const attn = struct {
+         ring: c_int = 0,
+         has_comp: c_int = 0,
+         qrope: c_int = 0, // R1c (split_kernel only): q arrives un-rotated and is RoPE'd as it loads
++        flags: c_int = 0, // bit 0: a.po L2 discard; bit 1: SWA need==1 direct SMEM merge
++        woa_xh: u64 = 0, // fused merge->wo_a.xh [g][R][hpg][512] fp16 (0: write bf16 out)
++        woa_suh: [8]u64 = @splat(0),
++        woa_hpg: c_int = 0,
++        _pad_end: c_int = 0,
+     };
+ 
+     comptime {
+-        std.debug.assert(@offsetOf(Args, "psh") == 144 and @offsetOf(Args, "sink") == 152 and @offsetOf(Args, "qrope") == 232 and @sizeOf(Args) == 240);
++        std.debug.assert(@offsetOf(Args, "psh") == 144 and @offsetOf(Args, "sink") == 152 and @offsetOf(Args, "qrope") == 232 and @offsetOf(Args, "woa_xh") == 240 and @offsetOf(Args, "woa_hpg") == 312 and @sizeOf(Args) == 320);
+     }
+ 
+     pub fn symbol(comptime kw: u32, comptime rows: bool, comptime hi: bool) [:0]const u8 {
+-- 
+2.43.0
+

@@ -1,0 +1,132 @@
+From 65b6fb1b388691d4732818f8b86f51ae652c4917 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 08:46:31 +0200
+Subject: [PATCH 62/69] dsv41: 0062 fuse target-head EXL3 BF16-kit logit
+ rounding into linear.cu store4 epilogue
+
+---
+ zig/kernels/cuda/exl3_block/linear.cu                 |  8 +++++++-
+ zig/src/cuda/exl3_block_dense.zig                     |  4 ++--
+ zig/src/families/deepseek_v41/block.zig               | 11 ++++++++++-
+ zig/src/families/deepseek_v41/block_moe.zig           | 11 ++++++++---
+ .../families/deepseek_v41/kernels_replay_experts.zig  |  5 +++--
+ 5 files changed, 30 insertions(+), 9 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/linear.cu b/zig/kernels/cuda/exl3_block/linear.cu
+index 03702147..2d76502d 100644
+--- a/zig/kernels/cuda/exl3_block/linear.cu
++++ b/zig/kernels/cuda/exl3_block/linear.cu
+@@ -13,7 +13,7 @@ using namespace tf_exl3;
+ 
+ namespace tf_exl3_linear {
+ 
+-enum DType : int { F16 = 0, BF16 = 1, F32 = 2 };
++enum DType : int { F16 = 0, BF16 = 1, F32 = 2, F32_KIT = 3 };
+ 
+ __device__ __forceinline__ void load4(const void* p, int dtype, size_t i, float (&v)[4]) {
+     if (dtype == F32) {
+@@ -35,6 +35,12 @@ __device__ __forceinline__ void load4(const void* p, int dtype, size_t i, float
+ __device__ __forceinline__ void store4(void* p, int dtype, size_t i, const float (&v)[4]) {
+     if (dtype == F32) {
+         *reinterpret_cast<float4*>(static_cast<float*>(p) + i) = make_float4(v[0], v[1], v[2], v[3]);
++    } else if (dtype == F32_KIT) {
++        *reinterpret_cast<float4*>(static_cast<float*>(p) + i) = make_float4(
++            __bfloat162float(__float2bfloat16_rn(v[0])),
++            __bfloat162float(__float2bfloat16_rn(v[1])),
++            __bfloat162float(__float2bfloat16_rn(v[2])),
++            __bfloat162float(__float2bfloat16_rn(v[3])));
+     } else if (dtype == BF16) {
+         __nv_bfloat162 a = __floats2bfloat162_rn(v[0], v[1]), b = __floats2bfloat162_rn(v[2], v[3]);
+         uint2 u;
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 84b91e74..c6b5e1df 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -4,12 +4,12 @@ const std = @import("std");
+ const cuda = @import("root.zig");
+ const lin2 = @import("exl3_block_lin2.zig");
+ 
+-pub const DType = enum(c_int) { f16 = 0, bf16 = 1, f32 = 2 };
++pub const DType = enum(c_int) { f16 = 0, bf16 = 1, f32 = 2, f32_kit = 3 };
+ 
+ pub fn dtypeSize(t: DType) usize {
+     return switch (t) {
+         .f16, .bf16 => 2,
+-        .f32 => 4,
++        .f32, .f32_kit => 4,
+     };
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 90a67c3f..fe77ec06 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -556,6 +556,15 @@ pub const Emitter = struct {
+ 
+     /// Upstream's rot_in + linear: one projection, its trellis as strips unless one 128-column block.
+     pub fn upstream(e: *Emitter, w: []const u8, x: Arg, k: i64, n: i64, y: Arg) !void {
++        return e.upstreamMode(w, x, k, n, y, false);
++    }
++
++    /// 0062: upstream EXL3 linear with fused BF16-kit rounding in the store4 epilogue (eliminates glue.kit_logits).
++    pub fn upstreamKit(e: *Emitter, w: []const u8, x: Arg, k: i64, n: i64, y: Arg) !void {
++        return e.upstreamMode(w, x, k, n, y, true);
++    }
++
++    fn upstreamMode(e: *Emitter, w: []const u8, x: Arg, k: i64, n: i64, y: Arg, kit: bool) !void {
+         if (e.o.format == .release_fp8) return @import("release_dense.zig").upstream(e, w, x, k, n, y);
+         const k2: i64 = try e.w.k2(w);
+         const xh = try e.buf("L.{s}.xh", .{w}, .f16, &.{ e.n, k });
+@@ -567,7 +576,7 @@ pub const Emitter = struct {
+         else
+             try e.strips(w, k, n);
+         if (pl[0] != 1) return error.Unsupported; // no upstream linear on the decode path splits K
+-        try e.ext("tensorfold_exl3_linear_v4.linear", &.{
++        try e.ext(if (kit) "tensorfold_exl3_linear_v4.linear_kit" else "tensorfold_exl3_linear_v4.linear", &.{
+             xh,                                                            T,            .{ .i = st[0] }, .{ .i = st[1] },           try e.weight("{s}.svh", .{w}, .f16, &.{n}), .none, y, .none,
+             try e.buf("L.{s}.cnt", .{w}, .i32, &.{8 * @divExact(n, 128)}), .{ .i = k2 }, .{ .i = 2 },     .{ .i = @intCast(pl[0]) }, .{ .i = @intCast(pl[1]) },
+         });
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 3738feb2..76e599b6 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -389,7 +389,12 @@ pub fn finish(e: *E) !void {
+     const D: i64 = e.cfg.hidden;
+     const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
+     const logits = try e.buf("w.logits", .{}, .f32, &.{ e.n, V });
+-    try e.upstream("head", try e.buf("w.out", .{}, .bf16, &.{ e.n, D }), D, V, logits);
+-    // the EXL3 kit rounds logits to bf16; the release keeps the reference's FP32 logits (D§5.5)
+-    if (e.o.format != .release_fp8) try e.glue("kit_logits", &.{logits});
++    if (e.o.format != .release_fp8 and e.o.r1) {
++        // 0062: fuse EXL3 BF16-kit logit rounding directly into head store4 epilogue (0 extra DRAM traffic).
++        try e.upstreamKit("head", try e.buf("w.out", .{}, .bf16, &.{ e.n, D }), D, V, logits);
++    } else {
++        try e.upstream("head", try e.buf("w.out", .{}, .bf16, &.{ e.n, D }), D, V, logits);
++        // the EXL3 kit rounds logits to bf16; the release keeps the reference's FP32 logits (D§5.5)
++        if (e.o.format != .release_fp8) try e.glue("kit_logits", &.{logits});
++    }
+ }
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index cee5740d..19ac5392 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -23,13 +23,14 @@ pub fn linearExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []co
+         try o.rotIn(x.ptr, try ioType(x.dtype), try c.ptr(1), try c.ptr(2), try dim(x, 0), try dim(x, 1));
+         return true;
+     }
+-    if (is(func, "linear") or is(func, "linear_skip")) {
++    if (is(func, "linear") or is(func, "linear_skip") or is(func, "linear_kit")) {
+         const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "stride_k", "stride_nb", "svh", "bias", "y", "Z", "counters", "K2", "cb", "SK", "WK", "skip" } };
+         if (try c.int(10) != 2) return false; // mul1 only is built (every DeepSeek-V4.1 matrix)
+         const xh = try c.tensor(0);
+         const y = try c.tensor(6);
+         const skip: u64 = if (is(func, "linear_skip")) try c.ptrOrNull(13) else 0;
+-        try o.linear(xh.ptr, try c.ptr(1), try c.int(2), try c.int(3), try c.ptr(4), try c.ptrOrNull(5), y.ptr, try ioType(y.dtype), try c.ptrOrNull(7), try c.ptr(8), try dim(xh, 0), try dim(xh, 1), try dim(y, 1), try c.u(9), try c.usz(11), try c.usz(12), skip);
++        const y_dt: dense.DType = if (is(func, "linear_kit")) .f32_kit else try ioType(y.dtype);
++        try o.linear(xh.ptr, try c.ptr(1), try c.int(2), try c.int(3), try c.ptr(4), try c.ptrOrNull(5), y.ptr, y_dt, try c.ptrOrNull(7), try c.ptr(8), try dim(xh, 0), try dim(xh, 1), try dim(y, 1), try c.u(9), try c.usz(11), try c.usz(12), skip);
+         return true;
+     }
+     if (is(func, "unpack")) {
+-- 
+2.43.0
+

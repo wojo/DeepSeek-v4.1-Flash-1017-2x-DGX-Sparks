@@ -1,0 +1,42 @@
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 774cf216..825fbf45 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -317,6 +317,13 @@ pub const Model = struct {
+         // TF_DSV41_PROFILE=<file>: the served engine's eager windows and prefill segments timed, JSON written at close
+         m.runner.prof = if (try @import("profile.zig").Profile.fromEnv(gpa, &m.driver)) |p| p.timer() else null;
+         const topp = try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null);
++        // Optional DSpark block width override (TF_DSV41_DSPARK_WIDTH: 1..cfg.dspark_block, 0 = checkpoint default)
++        if (try @import("sys").environment.read(?u32, "TF_DSV41_DSPARK_WIDTH", null)) |dw| {
++            if (dw >= 1 and dw <= m.cfg.dspark_block) {
++                m.cfg.dspark_block = dw;
++                if (m.tcfg.rank == 0) std.log.info("dspark: block width overridden to {d} (TF_DSV41_DSPARK_WIDTH)", .{dw});
++            }
++        }
+         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
+         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
+         m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 05cc4c6f..2ad20d6c 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -239,6 +239,7 @@ pub const Served = struct {
+             "TF_DSV41_L2PF_SITE_MASK",
+             "TF_DSV41_L2PF_O_NO_IX",
+             "TF_DSV41_L2PF_F2",
++            "TF_DSV41_DSPARK_WIDTH",
+         };
+         const env = @import("sys").environment;
+         for (keys) |k| {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index b14976ad..e6dc7aa3 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -21,6 +21,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DRAFT_ALPHA", .scope = .dsv41, .kind = .positive_real, .forms = "a positive finite proposal base-logit scale (default 1.0)" },
+     .{ .name = "TF_DSV41_DRAFT_BETA", .scope = .dsv41, .kind = .real, .forms = "a finite proposal Markov-bias scale >= 0 (default 1.0)" },
+     .{ .name = "TF_DSV41_DRAFT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "0 (use target top_p) or draft proposal nucleus in (0, 1]" },
++    .{ .name = "TF_DSV41_DSPARK_WIDTH", .scope = .dsv41, .kind = .u32, .min = 0, .max = 15, .forms = "0 (checkpoint default) or DSpark block width 1..dspark_block" },
+     .{ .name = "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_DRAFT_CHAIN_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MARGIN_CAL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

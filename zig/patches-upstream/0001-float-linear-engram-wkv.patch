@@ -1,0 +1,62 @@
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 97688491..b96722fd 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -296,7 +296,12 @@ pub fn engram(e: *E, L: u32) !void {
+     const N: i64 = (@as(i64, e.cfg.engram_max_ngram) + 1) * D;
+     const kv = try e.buf("L.engram.kv", .{}, .bf16, &.{ n, N });
+     try e.glue("engram_rows", &.{ try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K }), .{ .i = L } });
+-    try e.upstream(try e.fmt("L{d}.engram.wkv", .{L}), try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K }), K, N, kv);
++    const wkv = try e.fmt("L{d}.engram.wkv", .{L});
++    const rows = try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K });
++    if (e.w.plain(wkv))
++        try e.plain(.{ .w = wkv, .x = rows, .y = kv, .k = @intCast(K), .n = @intCast(N) })
++    else
++        try e.upstream(wkv, rows, K, N, kv);
+     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
+     try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
+         .{ .name = "X", .arg = try e.streams() },                              .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+diff --git a/zig/src/families/deepseek_v41/float_linear.zig b/zig/src/families/deepseek_v41/float_linear.zig
+index c6b6b5c2..4928115f 100644
+--- a/zig/src/families/deepseek_v41/float_linear.zig
++++ b/zig/src/families/deepseek_v41/float_linear.zig
+@@ -34,9 +34,12 @@ pub fn plain(e: *Emitter, p: Emitter.Proj) !void {
+ pub fn floatWidths(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths) !block.Widths {
+     var out: block.Widths = .{ .dense = try w.dense.clone(a), .experts = w.experts, .gm = w.gm };
+     var nb: [64]u8 = undefined;
+-    for (0..cfg.layers) |L| for (projections) |proj| {
+-        if (out.dense.getPtr(try std.fmt.bufPrint(&nb, "L{d}.attn.{s}", .{ L, proj }))) |k2| k2.* = 0;
+-    };
++    for (0..cfg.layers) |L| {
++        for (projections) |proj| {
++            if (out.dense.getPtr(try std.fmt.bufPrint(&nb, "L{d}.attn.{s}", .{ L, proj }))) |k2| k2.* = 0;
++        }
++        if (out.dense.getPtr(try std.fmt.bufPrint(&nb, "L{d}.engram.wkv", .{L}))) |k2| k2.* = 0;
++    }
+     return out;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/named.zig b/zig/src/families/deepseek_v41/named.zig
+index 67af6941..92c2f640 100644
+--- a/zig/src/families/deepseek_v41/named.zig
++++ b/zig/src/families/deepseek_v41/named.zig
+@@ -70,6 +70,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
+     .{ "attn.compressor.wgate.weight", Rule{ .name = "attn.comp_wgate.plain", .out = .f32_via_bf16 } },
+     .{ "attn.indexer.wk.weight", Rule{ .name = "attn.ix_wk.plain", .out = .f32_via_bf16 } },
+     .{ "attn.indexer.wq_b.weight", Rule{ .name = "attn.ix_wq_b.plain", .out = .f32_via_bf16 } },
++    .{ "engram.wkv.weight", Rule{ .name = "engram.wkv.plain", .out = .f32_via_bf16 } },
+     .{ "ffn.gate.weight", Rule{ .name = "moe.gate", .out = .bf16 } },
+     .{ "ffn.gate.bias", Rule{ .name = "moe.bias", .out = .f32 } },
+     .{ "engram.q_weight", Rule{ .name = "engram.qk", .out = .qk } },
+diff --git a/zig/src/families/deepseek_v41/names.zig b/zig/src/families/deepseek_v41/names.zig
+index 79b6be97..23dd4e53 100644
+--- a/zig/src/families/deepseek_v41/names.zig
++++ b/zig/src/families/deepseek_v41/names.zig
+@@ -81,6 +81,7 @@ pub fn plainOf(spec: GroupSpec) ?NativeSpec {
+         .comp_wgate => "attn.compressor.wgate.weight",
+         .ix_wk => "attn.indexer.wk.weight",
+         .ix_wq_b => "attn.indexer.wq_b.weight",
++        .engram_wkv => "engram.wkv.weight",
+         else => return null,
+     };
+     // `.half` is the indexer weights_proj's own storage rule: bf16 or fp16 in the pack, bf16 values in the forward

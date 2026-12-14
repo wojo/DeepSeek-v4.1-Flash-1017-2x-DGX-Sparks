@@ -1,0 +1,566 @@
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 778efccc..638bd12c 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -66,14 +66,21 @@ pub const Options = struct {
+     mhc_defer_hold_rows: i64 = 0,
+     /// TF_DSV41_MHC_PFDEC (0 = off): mixing sites of windows of at least this many rows on mhc_pf (block_wide.zig)
+     mhc_pf_rows: i64 = 0,
+-    /// TF_DSV41_L2PF_MB (bytes), _CHUNK_KB, _PACE_GBPS, _PACE_CTAS; the GPU's SMs (a segments launch's grid bound)
++    /// TF_DSV41_L2PF_MB (bytes), _O_MB, _F_MB, _X_MB, _HEAD_MB, _DELAY_US, _ENGRAM_LATE, _CHUNK_KB, _PACE_GBPS, _PACE_CTAS
+     l2pf_budget: u64 = 12 << 20,
++    l2pf_budget_o: u64 = 0,
++    l2pf_budget_f: u64 = 0,
++    l2pf_budget_x: u64 = 0,
++    l2pf_budget_head: u64 = 0,
++    l2pf_delay_ns: i64 = 0,
++    l2pf_engram_late: bool = true,
+     l2pf_chunk: i64 = 32768,
+     l2pf_pace_gbps: f64 = 150,
+     l2pf_pace_ctas: i64 = 2,
+     l2pf_site_mask: u8 = 7,
+     l2pf_o_no_ix: bool = false,
+     l2pf_f2: bool = false,
++    engram_wkv_shard: bool = false,
+     sms: i64 = 188,
+     /// TF_DSV41_EXPERT_TOPP (lossy). null: no pruning; the router's tail rounds kit weights and groups experts itself
+     expert_topp: ?f64 = null,
+@@ -128,6 +135,15 @@ pub const Options = struct {
+     pub fn holdsDeferred(o: Options, rows: i64) bool {
+         return o.mhc_defer_hold and (o.mhc_defer_hold_rows == 0 or rows <= o.mhc_defer_hold_rows);
+     }
++
++    pub fn siteBudget(o: Options, site: Emitter.L2Site) u64 {
++        const v = switch (site) {
++            .o => o.l2pf_budget_o,
++            .f => o.l2pf_budget_f,
++            .x => o.l2pf_budget_x,
++        };
++        return if (v > 0) v else o.l2pf_budget;
++    }
+ };
+ 
+ /// The paged pool as a window's calls see it: comp rows, index keys, page table and split table (TF_DSV41_KV_SPLIT).
+@@ -482,12 +498,15 @@ pub const Emitter = struct {
+ 
+     pub const linSrcs = block_prefetch.linSrcs;
+     pub const l2pfSources = block_prefetch.l2pfSources;
++    pub const headSources = block_prefetch.headSources;
+     pub const srcSizes = block_prefetch.srcSizes;
+     pub const take = block_prefetch.take;
++    pub const takeBudget = block_prefetch.takeBudget;
+     pub const prefetchO = block_prefetch.prefetchO;
+     pub const paced = block_prefetch.paced;
+     pub const prefetchF = block_prefetch.prefetchF;
+     pub const prefetchX = block_prefetch.prefetchX;
++    pub const prefetchHead = block_prefetch.prefetchHead;
+ 
+     const Group = struct { ws: []const []const u8, ks: []const i64, ns: []const i64 };
+ 
+@@ -602,7 +621,11 @@ pub const Emitter = struct {
+             try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+             try moe.mhc(e, L, "hc_ffn", .boundary);
+             try moe.moe(e, L);
+-            if (i + 1 < layers.len) try e.prefetchX(layers[i + 1]);
++            if (i + 1 < layers.len) {
++                if (!(e.o.l2pf_engram_late and e.cfg.isEngram(layers[i + 1]))) try e.prefetchX(layers[i + 1]);
++            } else if (head) {
++                try e.prefetchHead();
++            }
+             // `r1` (MOE_BF16): down_combine stores the partial as bf16, the exchange takes it as is
+             if (e.o.r1)
+                 try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) })
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 7c733714..8fe331fe 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -298,10 +298,23 @@ pub fn engram(e: *E, L: u32) !void {
+     try e.glue("engram_rows", &.{ try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K }), .{ .i = L } });
+     const wkv = try e.fmt("L{d}.engram.wkv", .{L});
+     const rows = try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K });
+-    if (e.w.plain(wkv))
+-        try e.plain(.{ .w = wkv, .x = rows, .y = kv, .k = @intCast(K), .n = @intCast(N) })
+-    else
++    if (e.w.plain(wkv)) {
++        if (e.o.engram_wkv_shard and e.o.world > 1) {
++            const N_local: i64 = (try @import("partition.zig").share(@intCast(N), e.o.rank, e.o.world)).len;
++            const kv_part = try e.view(.{ .buf = "L.engram.kv" }, .bf16, &.{ n, N_local }, &.{ N_local, 1 }, 0);
++            const chunk: i64 = @min(n, 256);
++            const kv_recv = try e.buf("L.engram.kv_recv", .{}, .bf16, &.{ e.o.world, chunk, N_local });
++            try e.plain(.{ .w = wkv, .x = rows, .y = kv_part, .k = @intCast(K), .n = @intCast(N_local) });
++            if (e.o.l2pf_engram_late) try e.prefetchX(L);
++            try e.glue("engram_wkv_gather", &.{ kv_part, kv_recv, kv });
++        } else {
++            try e.plain(.{ .w = wkv, .x = rows, .y = kv, .k = @intCast(K), .n = @intCast(N) });
++            if (e.o.l2pf_engram_late) try e.prefetchX(L);
++        }
++    } else {
+         try e.upstream(wkv, rows, K, N, kv);
++        if (e.o.l2pf_engram_late) try e.prefetchX(L);
++    }
+     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
+     try e.triton("_fuse_dec", .{ n, 1, 1 }, &.{
+         .{ .name = "X", .arg = try e.streams() },                              .{ .name = "x_stride", .arg = .{ .i = 4 * D } },
+diff --git a/zig/src/families/deepseek_v41/block_prefetch.zig b/zig/src/families/deepseek_v41/block_prefetch.zig
+index b3edc531..57018333 100644
+--- a/zig/src/families/deepseek_v41/block_prefetch.zig
++++ b/zig/src/families/deepseek_v41/block_prefetch.zig
+@@ -48,7 +48,8 @@ pub fn l2pfSources(e: *Emitter, L: u32, site: L2Site) ![]const L2Src {
+             const tp_u = try e.fmt("s.L{d}.ex.tp_u", .{L});
+             try out.append(e.a, .{ .kind = .weight, .name = try e.fmt("L{d}.moe.gate", .{L}), .bytes = gate_bytes });
+             const kt: u64 = @intCast(@divExact(D, 16));
+-            const rem: u64 = if (e.o.l2pf_budget > gate_bytes) e.o.l2pf_budget - gate_bytes else 0;
++            const f_budget = e.o.siteBudget(.f);
++            const rem: u64 = if (f_budget > gate_bytes) f_budget - gate_bytes else 0;
+             const stripe_bytes: u64 = shared / 16;
+             const head_bytes: u64 = @min(stripe_bytes, (rem / 32) / 16 * 16);
+             if (e.o.l2pf_f2 and kt % 16 == 0 and shared % 16 == 0 and head_bytes >= 16) {
+@@ -75,15 +76,23 @@ pub fn l2pfSources(e: *Emitter, L: u32, site: L2Site) ![]const L2Src {
+     return out.items;
+ }
+ 
++pub fn headSources(e: *Emitter) ![]const L2Src {
++    var out: std.ArrayList(L2Src) = .empty;
++    const D: i64 = e.cfg.hidden;
++    const V: i64 = (try @import("partition.zig").share(e.cfg.vocab, e.o.rank, e.o.world)).len;
++    try e.linSrcs(&out, &.{"head"}, &.{D}, &.{V});
++    return out.items;
++}
++
+ pub fn srcSizes(e: *Emitter, srcs: []const L2Src) ![]const u64 {
+     const out = try e.a.alloc(u64, srcs.len);
+     for (srcs, out) |x, *y| y.* = x.bytes;
+     return out;
+ }
+ 
+-/// l2pf.take: spans of `sizes` in order within the budget, the last one's head.
+-pub fn take(e: *const Emitter, sizes: []const u64) i64 {
+-    var left = e.o.l2pf_budget;
++/// l2pf.take: spans of `sizes` in order within `budget`, the last one's head.
++pub fn takeBudget(_: *const Emitter, sizes: []const u64, budget: u64) i64 {
++    var left = budget;
+     var rows: i64 = 0;
+     for (sizes) |s| {
+         if (left < 16) break;
+@@ -95,21 +104,27 @@ pub fn take(e: *const Emitter, sizes: []const u64) i64 {
+     return rows;
+ }
+ 
++/// l2pf.take: spans of `sizes` in order within the default budget, the last one's head.
++pub fn take(e: *const Emitter, sizes: []const u64) i64 {
++    return e.takeBudget(sizes, e.o.l2pf_budget);
++}
++
+ /// Site "o" (after wq_b): wo_a's groups, then wo_b; l2pf segments.
+ pub fn prefetchO(e: *Emitter, L: u32) !void {
+     if (e.o.format == .release_fp8) return; // no trellis words to prefetch: the release path runs without L2PF
+     if ((e.o.l2pf_site_mask & 1) == 0) return;
+     if (e.o.l2pf_o_no_ix and (e.cfg.mode(L) == .full or e.cfg.mode(L) == .reindex)) return;
+     const sizes = try e.srcSizes(try e.l2pfSources(L, .o));
++    const budget = e.o.siteBudget(.o);
+     var total: u64 = 0;
+-    var left = e.o.l2pf_budget;
++    var left = budget;
+     for (sizes) |s| {
+         if (left < 16) break;
+         const n = @min(left, s) / 16 * 16;
+         total += n;
+         left -= n;
+     }
+-    const rows = e.take(sizes);
++    const rows = e.takeBudget(sizes, budget);
+     if (rows == 0 or total == 0) return;
+     const pieces = std.math.divCeil(u64, total, @intCast(e.o.l2pf_chunk)) catch 1;
+     const grid: i64 = @max(1, @min(e.o.sms, @as(i64, @intCast(std.math.divCeil(u64, pieces, 128) catch 1))));
+@@ -119,19 +134,26 @@ pub fn prefetchO(e: *Emitter, L: u32) !void {
+ pub fn paced(e: *Emitter, role: []const u8, rows: i64) !void {
+     if (rows == 0) return;
+     const ns: i64 = @max(1, @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(e.o.l2pf_chunk)) / e.o.l2pf_pace_gbps))));
+-    try e.ext("tf_dsv41_l2pace_v1.paced", &.{ .{ .opaque_table = (try e.buf("{s}", .{role}, .i64, &.{ rows, 2 })).t }, .{ .i = e.o.l2pf_pace_ctas }, .{ .i = e.o.l2pf_chunk }, .{ .i = ns }, .{ .i = 0 } });
++    try e.ext("tf_dsv41_l2pace_v1.paced", &.{ .{ .opaque_table = (try e.buf("{s}", .{role}, .i64, &.{ rows, 2 })).t }, .{ .i = e.o.l2pf_pace_ctas }, .{ .i = e.o.l2pf_chunk }, .{ .i = ns }, .{ .i = e.o.l2pf_delay_ns } });
+ }
+ 
+ /// Site "f" (after the attention sublayer): the router's gate, then the shared expert's gate and up trellises.
+ pub fn prefetchF(e: *Emitter, L: u32) !void {
+     if (e.o.format == .release_fp8) return;
+     if ((e.o.l2pf_site_mask & 2) == 0) return;
+-    try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), e.take(try e.srcSizes(try e.l2pfSources(L, .f))));
++    try e.paced(try e.fmt("s.L{d}.pf.f", .{L}), e.takeBudget(try e.srcSizes(try e.l2pfSources(L, .f)), e.o.siteBudget(.f)));
+ }
+ 
+ /// Site "x" of the block before `nxt` (after its MoE): `nxt`'s x group, then its q group.
+ pub fn prefetchX(e: *Emitter, nxt: u32) !void {
+     if (e.o.format == .release_fp8) return;
+     if ((e.o.l2pf_site_mask & 4) == 0) return;
+-    try e.paced(try e.fmt("s.L{d}.pf.x", .{nxt}), e.take(try e.srcSizes(try e.l2pfSources(nxt, .x))));
++    try e.paced(try e.fmt("s.L{d}.pf.x", .{nxt}), e.takeBudget(try e.srcSizes(try e.l2pfSources(nxt, .x)), e.o.siteBudget(.x)));
++}
++
++/// Head prefetch (after the last layer's MoE, before lm_head): head.suh, head.svh, head trellis words.
++pub fn prefetchHead(e: *Emitter) !void {
++    if (e.o.format == .release_fp8) return;
++    if (e.o.l2pf_budget_head < 16) return;
++    try e.paced("s.head.pf", e.takeBudget(try e.srcSizes(try e.headSources()), e.o.l2pf_budget_head));
+ }
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 916f197e..e4c1cbd5 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -353,7 +353,7 @@ pub const Seg = struct {
+             if (e.marks) |m| try m.append(e.a, e.out.items.len); // its MoE part
+             try s.site(L, "hc_ffn", .boundary);
+             try s.moeBlock(L);
+-            if (s.short and i + 1 < layers.len) try e.prefetchX(layers[i + 1]);
++            if (s.short and i + 1 < layers.len and !(e.o.l2pf_engram_late and e.cfg.isEngram(layers[i + 1]))) try e.prefetchX(layers[i + 1]);
+             if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
+             s.sent_moe = false;
+             if (e.o.trace) {
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index c8fb6b6d..7efbff44 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -245,7 +245,19 @@ pub fn engram(s: *Seg, L: u32) !void {
+     const kv = try e.buf("L.engram.kv", .{}, .bf16, &.{ n, N });
+     const rws = try e.buf("L.engram.rows", .{}, .bf16, &.{ n, K });
+     try e.glue("engram_rows", &.{ rws, .{ .i = L } });
+-    try s.proj(try e.fmt("L{d}.engram.wkv", .{L}), .strips, rws, K, N, kv);
++    const wkv = try e.fmt("L{d}.engram.wkv", .{L});
++    if (e.o.engram_wkv_shard and e.o.world > 1 and e.w.plain(wkv)) {
++        const N_local: i64 = (try @import("partition.zig").share(@intCast(N), e.o.rank, e.o.world)).len;
++        const kv_part = try e.view(.{ .buf = "L.engram.kv" }, .bf16, &.{ n, N_local }, &.{ N_local, 1 }, 0);
++        const chunk: i64 = @min(n, 256);
++        const kv_recv = try e.buf("L.engram.kv_recv", .{}, .bf16, &.{ e.o.world, chunk, N_local });
++        try e.plain(.{ .w = wkv, .x = rws, .y = kv_part, .k = @intCast(K), .n = @intCast(N_local) });
++        if (s.short and e.o.l2pf_engram_late) try e.prefetchX(L);
++        try e.glue("engram_wkv_gather", &.{ kv_part, kv_recv, kv });
++    } else {
++        try s.proj(wkv, .strips, rws, K, N, kv);
++        if (s.short and e.o.l2pf_engram_late) try e.prefetchX(L);
++    }
+     const qk = try e.weight("L{d}.engram.qk", .{L}, .f32, &.{ e.cfg.hc_mult, D });
+     // image positions (TF_DSV41_IMAGES=native): the gate times vision.window's keep (0 there)
+     const keep: ?Arg = if (e.o.image_keep) try e.buf("w.engram.keep", .{}, .f32, &.{n}) else null;
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 825fbf45..ad33b1a9 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -247,7 +247,14 @@ pub const Model = struct {
+         const float_linear = try @import("serve_knobs.zig").floatLinear(&@import("serve_knobs.zig").env);
+         m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
+         try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
+-        m.weights = .{ .gpa = gpa, .digest = false }; // no weights check reads the digests here (load.zig)
++        const engram_wkv_shard = world > 1 and try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_WKV_SHARD", true);
++        m.weights = .{
++            .gpa = gpa,
++            .digest = false,
++            .engram_shard_rank = if (engram_wkv_shard) m.tcfg.rank else 0,
++            .engram_shard_world = if (engram_wkv_shard) world else 1,
++        }; // no weights check reads the digests here (load.zig)
++        if (engram_wkv_shard and m.tcfg.rank == 0) std.log.info("engram wkv: output-column sharded across {d} ranks (TF_DSV41_ENGRAM_WKV_SHARD=1)", .{world});
+         // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
+         var cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
+         defer if (cache) |*c| c.deinit();
+@@ -326,7 +333,7 @@ pub const Model = struct {
+         }
+         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
+         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
+-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage }, &m.runner, comm);
++        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard }, &m.runner, comm);
+         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
+         cuda_stage.configureForward(&m.f, backbone, o);
+         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
+diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
+index f47d7aa7..6dc8e7a0 100644
+--- a/zig/src/families/deepseek_v41/cuda_weights.zig
++++ b/zig/src/families/deepseek_v41/cuda_weights.zig
+@@ -25,6 +25,8 @@ pub const Weights = struct {
+     source: cuda.copy_source.Stage = .{},
+     dirty: bool = false,
+     poisoned: bool = false,
++    engram_shard_rank: u32 = 0,
++    engram_shard_world: u32 = 1,
+     fn finish(w: *Weights) !void {
+         if (w.dirty) try w.driver.?.synchronize();
+         w.dirty = false;
+@@ -78,7 +80,22 @@ pub const Weights = struct {
+     fn isPlainF32(n: named.Named) bool {
+         return n.kind == .f32 and (std.mem.endsWith(u8, n.name, ".plain") or std.mem.endsWith(u8, n.name, ".ix_wp")) and (n.bytes.len & 3) == 0;
+     }
+-    fn devLen(n: named.Named) usize {
++    const PlainSlice = struct {
++        byte_lo: usize,
++        byte_len: usize,
++        rows: usize,
++    };
++    fn plainSlice(w: *const Weights, n: named.Named) !?PlainSlice {
++        if (w.engram_shard_world <= 1) return null;
++        if (!isPlainF32(n) or n.rank != 2) return null;
++        if (!std.mem.endsWith(u8, n.name, ".engram.wkv.plain")) return null;
++        const part = try @import("partition.zig").share(@intCast(n.shape[0]), w.engram_shard_rank, w.engram_shard_world);
++        const row_bytes = n.shape[1] * 4;
++        if (n.bytes.len != n.shape[0] * row_bytes) return null;
++        return .{ .byte_lo = @as(usize, part.lo) * row_bytes, .byte_len = @as(usize, part.len) * row_bytes, .rows = part.len };
++    }
++    fn devLen(w: *const Weights, n: named.Named) !usize {
++        if (try w.plainSlice(n)) |sl| return sl.byte_len / 2;
+         return if (isPlainF32(n)) n.bytes.len / 2 else n.bytes.len;
+     }
+     fn transfer(w: *Weights, d: *const cuda.Driver, items: []const named.Named) !void {
+@@ -86,7 +103,7 @@ pub const Weights = struct {
+         for (items, 0..) |n, i| {
+             if (w.map.contains(n.name)) return error.DuplicateWeight;
+             for (items[0..i]) |old| if (std.mem.eql(u8, old.name, n.name)) return error.DuplicateWeight;
+-            total = try std.math.add(usize, total, devLen(n));
++            total = try std.math.add(usize, total, try w.devLen(n));
+         }
+         const held = try std.math.add(usize, w.bytes, total);
+         try w.map.ensureUnusedCapacity(w.gpa, @intCast(items.len));
+@@ -106,10 +123,14 @@ pub const Weights = struct {
+         var offset: usize = 0;
+         for (items, 0..) |n, i| {
+             var sha: [32]u8 = @splat(0);
+-            if (w.digest) std.crypto.hash.sha2.Sha256.hash(n.bytes, &sha, .{});
+-            const dlen = devLen(n);
++            const sl = try w.plainSlice(n);
++            const src_bytes = if (sl) |s| n.bytes[s.byte_lo .. s.byte_lo + s.byte_len] else n.bytes;
++            if (w.digest) std.crypto.hash.sha2.Sha256.hash(src_bytes, &sha, .{});
++            const dlen = try w.devLen(n);
+             const dkind: named.Kind = if (isPlainF32(n)) .bf16 else n.kind;
+-            w.map.putAssumeCapacity(keys[i], .{ .ptr = buf.ptr + offset, .len = dlen, .kind = dkind, .sha256 = sha, .shape = n.shape, .rank = n.rank });
++            var shape = n.shape;
++            if (sl) |s| shape[0] = s.rows;
++            w.map.putAssumeCapacity(keys[i], .{ .ptr = buf.ptr + offset, .len = dlen, .kind = dkind, .sha256 = sha, .shape = shape, .rank = n.rank });
+             offset += dlen;
+         }
+         w.bytes = held;
+@@ -117,22 +138,24 @@ pub const Weights = struct {
+         offset = 0;
+         for (items) |n| {
+             if (isPlainF32(n)) {
++                const sl = try w.plainSlice(n);
++                const src = if (sl) |s| n.bytes[s.byte_lo .. s.byte_lo + s.byte_len] else n.bytes;
+                 const chunk = std.mem.alignBackward(usize, @import("host_stage.zig").upload_chunk, 4);
+                 var from: usize = 0;
+-                while (from < n.bytes.len) {
+-                    const len = @min(n.bytes.len - from, chunk);
++                while (from < src.len) {
++                    const len = @min(src.len - from, chunk);
+                     const half = len / 2;
+                     const copy = try w.source.take(d, half);
+                     var j: usize = 0;
+                     while (j < len) : (j += 4) {
+-                        copy[j / 2] = n.bytes[from + j + 2];
+-                        copy[j / 2 + 1] = n.bytes[from + j + 3];
++                        copy[j / 2] = src[from + j + 2];
++                        copy[j / 2 + 1] = src[from + j + 3];
+                     }
+                     w.dirty = true;
+                     try w.source.copyTo(buf, offset + from / 2, .{ .d = d, .handle = null });
+                     from += len;
+                 }
+-                offset += n.bytes.len / 2;
++                offset += src.len / 2;
+             } else {
+                 var from: usize = 0;
+                 while (from < n.bytes.len) {
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 5fa2bbd5..a522a285 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -66,6 +66,29 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+     const s = r.stream.handle;
+     const k = r.kernels.others(r.stream);
+     if (try selectionGlue(k, r, c, step)) return;
++    if (std.mem.eql(u8, step, "engram_wkv_gather")) {
++        const part = c.args[0].arg.t;
++        const recv = c.args[1].arg.t;
++        const out = c.args[2].arg.t;
++        const n: usize = @intCast(part.shape[0]);
++        const n_local: usize = @intCast(part.shape[1]);
++        const chunk: usize = @intCast(recv.shape[1]);
++        const W_ranks: usize = f.comm.world();
++        if (n_local * W_ranks != @as(usize, @intCast(out.shape[1])) or @as(usize, @intCast(out.shape[0])) != n or chunk == 0) return error.BadGlue;
++        const src_base = try r.tensorAddr(part);
++        const recv_base = try r.tensorAddr(recv);
++        const dst_base = try r.tensorAddr(out);
++        const full_n: usize = W_ranks * n_local;
++        var r_end: usize = n;
++        while (r_end > 0) {
++            const m: usize = @min(r_end, chunk);
++            const r0: usize = r_end - m;
++            try f.comm.allGather(src_base + 2 * r0 * n_local, recv_base, m * n_local, .bf16, s);
++            try k.gatherCols(recv_base, W_ranks, m, n_local, dst_base + 2 * r0 * full_n);
++            r_end = r0;
++        }
++        return;
++    }
+     const p = f.slot.pending.?;
+     const D: usize = f.cfg.hidden;
+     const W: usize = f.comm.world();
+diff --git a/zig/src/families/deepseek_v41/l2pf.zig b/zig/src/families/deepseek_v41/l2pf.zig
+index f902b83c..bc835f6f 100644
+--- a/zig/src/families/deepseek_v41/l2pf.zig
++++ b/zig/src/families/deepseek_v41/l2pf.zig
+@@ -36,7 +36,7 @@ pub fn settings(o: block.Options) !Settings {
+         .{ .name = "TF_DSV41_L2PF_CHUNK_KB", .want = @as(f64, @floatFromInt(o.l2pf_chunk)) / 1024 },
+         .{ .name = "TF_DSV41_L2PF_PACE_GBPS", .want = o.l2pf_pace_gbps },
+         .{ .name = "TF_DSV41_L2PF_PACE_CTAS", .want = @floatFromInt(o.l2pf_pace_ctas) },
+-        .{ .name = "TF_DSV41_L2PF_DELAY_US", .want = 0 },
++        .{ .name = "TF_DSV41_L2PF_DELAY_US", .want = @as(f64, @floatFromInt(o.l2pf_delay_ns)) / 1000.0 },
+     };
+     for (fixed) |k| if (get(k.name)) |v| {
+         const x = @import("sys").environment.value(f64, k.name, v, k.want) catch return error.InvalidEnvironment;
+@@ -130,9 +130,10 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+         const srcs = try e.l2pfSources(L, site);
+         const at = try a.alloc(?Located, srcs.len);
+         for (srcs, at) |x, *y| y.* = try locate(r, weights, x);
++        const budget = f.opts.siteBudget(site);
+         var spans: std.ArrayList(Span) = .empty;
+-        try take(&spans, a, srcs, at, f.opts.l2pf_budget);
+-        const want = rowsOf(srcs, f.opts.l2pf_budget);
++        try take(&spans, a, srcs, at, budget);
++        const want = rowsOf(srcs, budget);
+         if (spans.items.len != want) {
+             log.err("l2pf: {s} resolves {d} spans, the emitter's table holds {d}", .{ role, spans.items.len, want });
+             return error.L2pfTable;
+@@ -146,8 +147,29 @@ fn fill(gpa: std.mem.Allocator, f: *fwd.Forward, weights: *const load.Weights, s
+         try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
+         p.tables += 1;
+     };
++    var head_bytes: u64 = 0;
++    if (f.opts.l2pf_budget_head >= 16) if (r.addressOf("s.head.pf")) |table| {
++        const srcs = try e.headSources();
++        const at = try a.alloc(?Located, srcs.len);
++        for (srcs, at) |x, *y| y.* = try locate(r, weights, x);
++        var spans: std.ArrayList(Span) = .empty;
++        try take(&spans, a, srcs, at, f.opts.l2pf_budget_head);
++        const want = rowsOf(srcs, f.opts.l2pf_budget_head);
++        if (spans.items.len != want) {
++            log.err("l2pf: s.head.pf resolves {d} spans, the emitter's table holds {d}", .{ spans.items.len, want });
++            return error.L2pfTable;
++        }
++        const words = try a.alloc(i64, 2 * spans.items.len);
++        for (spans.items, 0..) |sp, i| {
++            words[2 * i] = @intCast(sp.addr);
++            words[2 * i + 1] = @intCast(sp.bytes);
++            head_bytes += sp.bytes;
++        }
++        try cuda.DeviceBuffer.upload(.{ .d = r.d, .ptr = table, .len = 16 * spans.items.len }, 0, std.mem.sliceAsBytes(words));
++        p.tables += 1;
++    };
+     r.l2pf = &p.side;
+-    log.info("l2pf: bulk, {d:.1} MiB a site (mask={d}, f2={}, o_no_ix={}), {d} tables (o {d:.1} / f {d:.1} / x {d:.1} MiB), sites x / f paced at {d:.0} GB/s on {d} CTAs, windows <= {d} rows, a side stream", .{ mib(f.opts.l2pf_budget), f.opts.l2pf_site_mask, f.opts.l2pf_f2, f.opts.l2pf_o_no_ix, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
++    log.info("l2pf: bulk, O={d:.1}/F={d:.1}/X={d:.1}/H={d:.1} MiB (mask={d}, f2={}, o_no_ix={}, engram_late={}, delay={d:.1}us), {d} tables (o {d:.1} / f {d:.1} / x {d:.1} / h {d:.1} MiB), paced at {d:.0} GB/s on {d} CTAs, windows <= {d} rows", .{ mib(f.opts.siteBudget(.o)), mib(f.opts.siteBudget(.f)), mib(f.opts.siteBudget(.x)), mib(f.opts.l2pf_budget_head), f.opts.l2pf_site_mask, f.opts.l2pf_f2, f.opts.l2pf_o_no_ix, f.opts.l2pf_engram_late, @as(f64, @floatFromInt(f.opts.l2pf_delay_ns)) / 1000.0, p.tables, mib(p.bytes[0]), mib(p.bytes[1]), mib(p.bytes[2]), mib(head_bytes), f.opts.l2pf_pace_gbps, f.opts.l2pf_pace_ctas, s.rows });
+     return p;
+ }
+ 
+@@ -167,6 +189,8 @@ fn locate(r: *const run.Runner, weights: *const load.Weights, x: block.Emitter.L
+             const lanes = try std.fmt.bufPrint(&nb, "s.{s}.lanes", .{x.name});
+             // in place (TF_DSV41_FORMS_INPLACE) the form lives in its trellis weight's buffer
+             if (r.addressOf(lanes)) |p| return .{ .addr = p, .end = ownedEnd(r, p) orelse weightEnd(weights, p) orelse return error.L2pfSpan };
++            const strips = try std.fmt.bufPrint(&nb, "s.{s}.T", .{x.name});
++            if (r.addressOf(strips)) |p| return .{ .addr = p, .end = ownedEnd(r, p) orelse weightEnd(weights, p) orelse return error.L2pfSpan };
+             const tr = try std.fmt.bufPrint(&nb, "{s}.trellis", .{x.name});
+             const t = weights.get(tr) orelse return null;
+             return .{ .addr = t.ptr, .end = t.ptr + t.len };
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 9437f5eb..b557ac9c 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -199,7 +199,7 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v7-p0034\x00");
++        h.update("dsv41-calib-v8-p0038\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+@@ -225,9 +225,12 @@ pub const Served = struct {
+             "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS",
+             "TF_DSV41_DRAFT_CHAIN_CUDA",
+             "TF_DSV41_NUCLEUS",
++            "TF_DSV41_KV_SPLIT",
+             "TF_DSV41_KV_SPLIT_COMPACT",
+             "TF_DSV41_KV_SPLIT_DEDUP",
+             "TF_DSV41_KV_SPLIT_EARLY",
++            "TF_DSV41_KV_SPLIT_HISTORY",
++            "TF_DSV41_ENGRAM_WKV_SHARD",
+             "TF_TP_ROCE_CHUNKED_KB",
+             "TF_TP_MAILBOX_MAX_KB",
+             "TF_DSV41_INDEX_BUDGET_MIB",
+@@ -237,6 +240,12 @@ pub const Served = struct {
+             "TF_DSV41_DENSE_PDL",
+             "TF_DSV41_L2PF",
+             "TF_DSV41_L2PF_MB",
++            "TF_DSV41_L2PF_O_MB",
++            "TF_DSV41_L2PF_F_MB",
++            "TF_DSV41_L2PF_X_MB",
++            "TF_DSV41_L2PF_HEAD_MB",
++            "TF_DSV41_L2PF_DELAY_US",
++            "TF_DSV41_L2PF_ENGRAM_LATE",
+             "TF_DSV41_L2PF_PACE_GBPS",
+             "TF_DSV41_L2PF_SITE_MASK",
+             "TF_DSV41_L2PF_O_NO_IX",
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index b849762c..2ce359ab 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -31,11 +31,31 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.kv_norm_store = try kvNormStore(&env);
+     f.opts.router_group_rot = try routerGroupRot(&env);
+     f.opts.x3ld_epi = try x3ldEpi(&env);
+-    // GB10 L2PF knobs: propagate budget, pacing, site mask, and F2 K-major interleaved .f stripes to emitter & filler
++    // GB10 L2PF knobs: propagate default & per-site budgets, pacing, delay, site mask, late engram .x, and F2 stripes
+     if (env("TF_DSV41_L2PF_MB")) |v| {
+         const mb = try @import("sys").environment.value(f64, "TF_DSV41_L2PF_MB", v, 12.0);
+         if (mb > 0.0) f.opts.l2pf_budget = (@as(u64, @intFromFloat(@round(mb * 1024.0 * 1024.0))) / 16) * 16;
+     }
++    if (env("TF_DSV41_L2PF_O_MB")) |v| {
++        const mb = try @import("sys").environment.value(f64, "TF_DSV41_L2PF_O_MB", v, 0.0);
++        if (mb > 0.0) f.opts.l2pf_budget_o = (@as(u64, @intFromFloat(@round(mb * 1024.0 * 1024.0))) / 16) * 16;
++    }
++    if (env("TF_DSV41_L2PF_F_MB")) |v| {
++        const mb = try @import("sys").environment.value(f64, "TF_DSV41_L2PF_F_MB", v, 0.0);
++        if (mb > 0.0) f.opts.l2pf_budget_f = (@as(u64, @intFromFloat(@round(mb * 1024.0 * 1024.0))) / 16) * 16;
++    }
++    if (env("TF_DSV41_L2PF_X_MB")) |v| {
++        const mb = try @import("sys").environment.value(f64, "TF_DSV41_L2PF_X_MB", v, 0.0);
++        if (mb > 0.0) f.opts.l2pf_budget_x = (@as(u64, @intFromFloat(@round(mb * 1024.0 * 1024.0))) / 16) * 16;
++    }
++    if (env("TF_DSV41_L2PF_HEAD_MB")) |v| {
++        const mb = try @import("sys").environment.value(f64, "TF_DSV41_L2PF_HEAD_MB", v, 0.0);
++        if (mb > 0.0) f.opts.l2pf_budget_head = (@as(u64, @intFromFloat(@round(mb * 1024.0 * 1024.0))) / 16) * 16;
++    }
++    if (env("TF_DSV41_L2PF_DELAY_US")) |v| {
++        const us = try @import("sys").environment.value(f64, "TF_DSV41_L2PF_DELAY_US", v, 0.0);
++        if (us >= 0.0) f.opts.l2pf_delay_ns = @intFromFloat(@round(us * 1000.0));
++    }
+     if (env("TF_DSV41_L2PF_PACE_GBPS")) |v| {
+         const gbps = try @import("sys").environment.value(f64, "TF_DSV41_L2PF_PACE_GBPS", v, 150.0);
+         if (gbps > 0.0) f.opts.l2pf_pace_gbps = gbps;
+@@ -43,6 +63,7 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.l2pf_site_mask = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_L2PF_SITE_MASK", 7));
+     f.opts.l2pf_o_no_ix = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_O_NO_IX", false);
+     f.opts.l2pf_f2 = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_F2", false);
++    f.opts.l2pf_engram_late = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_ENGRAM_LATE", true);
+     f.opts.pfd = try pfDense(a, io, &env);
+     // TF_DSV41_PF_4K: the forward's own options keep 2,048-row segments; 4,096-row ones use the prefill workspace
+     const big = try pf4k(&env);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index e37ac88b..9eea57bc 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -20,6 +20,12 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_L2PF_SITE_MASK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 7, .forms = "bitmask 0..7 (bit0=o, bit1=f, bit2=x)" },
+     .{ .name = "TF_DSV41_L2PF_O_NO_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_L2PF_F2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_L2PF_O_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .o (0 = TF_DSV41_L2PF_MB)" },
++    .{ .name = "TF_DSV41_L2PF_F_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .f (0 = TF_DSV41_L2PF_MB)" },
++    .{ .name = "TF_DSV41_L2PF_X_MB", .scope = .dsv41, .kind = .real, .forms = "per-site L2PF budget in MiB for site .x (0 = TF_DSV41_L2PF_MB)" },
++    .{ .name = "TF_DSV41_L2PF_HEAD_MB", .scope = .dsv41, .kind = .real, .forms = "L2PF budget in MiB for lm_head after last layer (0 = off)" },
++    .{ .name = "TF_DSV41_L2PF_ENGRAM_LATE", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (defer L1/L14 .x prefetch until after engram.wkv GEMM)" },
++    .{ .name = "TF_DSV41_ENGRAM_WKV_SHARD", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (shard engram.wkv output rows across TP ranks; default 1)" },
+     .{ .name = "TF_DSV41_DRAFT_ALPHA", .scope = .dsv41, .kind = .positive_real, .forms = "a positive finite proposal base-logit scale (default 1.0)" },
+     .{ .name = "TF_DSV41_DRAFT_BETA", .scope = .dsv41, .kind = .real, .forms = "a finite proposal Markov-bias scale >= 0 (default 1.0)" },
+     .{ .name = "TF_DSV41_DRAFT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "0 (use target top_p) or draft proposal nucleus in (0, 1]" },

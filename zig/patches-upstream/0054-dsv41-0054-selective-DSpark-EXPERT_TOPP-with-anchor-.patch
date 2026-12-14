@@ -1,0 +1,244 @@
+From fef29407cdbe68544f761a62990434d6e53dd001 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:41:56 +0200
+Subject: [PATCH 54/58] dsv41: 0054 selective DSpark EXPERT_TOPP with
+ anchor-row protection (rg.Args offset 92)
+
+---
+ zig/kernels/cuda/deepseek_v41/router_gemv.cu  | 12 ++++++----
+ zig/src/families/deepseek_v41/block.zig       |  6 +++++
+ zig/src/families/deepseek_v41/block_moe.zig   | 23 +++++++++++++++++--
+ zig/src/families/deepseek_v41/dspark_emit.zig |  6 +++++
+ .../deepseek_v41/kernels_replay_ops.zig       |  3 ++-
+ .../families/deepseek_v41/kernels_shapes.zig  |  3 ++-
+ .../families/deepseek_v41/serve_engine.zig    |  4 +++-
+ .../deepseek_v41/serve_knobs_apply.zig        |  2 ++
+ zig/src/platform/environment_dsv41_rules.zig  |  2 ++
+ 9 files changed, 52 insertions(+), 9 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/router_gemv.cu b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+index 8f316cad..12ac98f9 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_gemv.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_gemv.cu
+@@ -85,7 +85,7 @@ __device__ __forceinline__ void prune_row(const Prune& P, int K, float (&w)[KMAX
+ }
+ 
+ // Prune pass of one selected row (lane 0); noinline so its arrays never share a live range with select_row's
+-__device__ __noinline__ void prune_pass(const Prune& P, int K, int kit, int* pick, float* wts, int* psh) {
++__device__ __noinline__ void prune_pass(const Prune& P, int K, int kit, int protect, int* pick, float* wts, int* psh) {
+     float wv[KMAX];
+     int ip[KMAX];
+ #pragma unroll
+@@ -93,7 +93,7 @@ __device__ __noinline__ void prune_pass(const Prune& P, int K, int kit, int* pic
+         wv[t] = t < K ? wts[t] : 0.0f;
+         ip[t] = t < K ? pick[t] : 0;
+     }
+-    prune_row(P, K, wv, ip);
++    if (!protect) prune_row(P, K, wv, ip);
+ #pragma unroll
+     for (int t = 0; t < KMAX; ++t) {
+         if (t >= K) break;
+@@ -170,6 +170,7 @@ struct Args {
+     int R, E, K, slots, select;
+     float scale;
+     int kit;                // the routed weights rounded to fp16 (pick.kit_weights, folded)
++    int anchor_stride;      // >0: protect rows (row % anchor_stride == 0) from top-p prune (keeps kit rounding)
+     int* gid;               // group != 0: upstream's group kernel folded (one row tile only): distinct ids (< GE)
+     int* gcnt;              //   in id order, their count, members [., maxm] row * 32 + slot in row order, -1 after
+     int* gmem;
+@@ -264,9 +265,11 @@ __device__ __forceinline__ void tail(const Args& a, int r0, int nr, int tid, int
+                    a.pick + (size_t)(r0 + r) * a.slots, a.wts + (size_t)(r0 + r) * a.slots, psh + r * a.slots, lane,
+                    a.prune);
+     if (a.prune.on && lane == 0)                    // the rule, then the kit rounding (each lane 0: its own rows)
+-        for (int r = warp; r < nr; r += NW)
+-            prune_pass(a.prune, a.K, a.kit, a.pick + (size_t)(r0 + r) * a.slots, a.wts + (size_t)(r0 + r) * a.slots,
++        for (int r = warp; r < nr; r += NW) {
++            const int prot = (a.anchor_stride > 0 && ((r0 + r) % a.anchor_stride == 0)) ? 1 : 0;
++            prune_pass(a.prune, a.K, a.kit, prot, a.pick + (size_t)(r0 + r) * a.slots, a.wts + (size_t)(r0 + r) * a.slots,
+                        psh + r * a.slots);
++        }
+     if (GROUP && a.group) {
+         __syncthreads();
+         group_rows<NW>(a, psh, sh + TAIL_INTS, tid);
+@@ -468,6 +471,7 @@ void dsv41_rg_route_cuda(const at::Tensor& X, const at::Tensor& W, const at::Ten
+     a.R = (int)R; a.E = (int)E; a.K = (int)K; a.slots = (int)slots; a.select = select ? 1 : 0;
+     a.scale = (float)scale;
+     a.kit = kit ? 1 : 0;
++    a.anchor_stride = 0;
+     a.group = group ? 1 : 0;
+     a.gid = group ? gid.data_ptr<int>() : nullptr;
+     a.gcnt = group ? gcnt.data_ptr<int>() : nullptr;
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 2ccf619f..73b9e5d8 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -85,6 +85,9 @@ pub const Options = struct {
+     sms: i64 = 188,
+     /// TF_DSV41_EXPERT_TOPP (lossy). null: no pruning; the router's tail rounds kit weights and groups experts itself
+     expert_topp: ?f64 = null,
++    /// TF_DSV41_DS_EXPERT_TOPP / _MODE (proposal-only, 100% unbiased): selective DSpark MoE top-p pruning (default off)
++    ds_expert_topp: ?f64 = null,
++    ds_expert_topp_mode: u8 = 1,
+     /// after each block, its streams with the last post applied out of place, to glue step "trace" (never served)
+     trace: bool = false,
+     /// DSpark's taps: boundaries entering target layers write the streams' mean into "w.taps" bf16 [n, 3 x hidden]
+@@ -204,6 +207,9 @@ pub const Emitter = struct {
+     marks: ?*std.ArrayList(usize) = null,
+     /// its first row in the run's narrow per-row roles, a multiple of 4 (16-byte aligned slices); 0 elsewhere
+     cnt0: i64 = 0,
++    /// DSpark selective MoE pruning context (set by dspark_emit.zig around moe.moe): final layer flag & per-slot width
++    ds_moe_final: bool = false,
++    ds_row_stride: i64 = 0,
+ 
+     pub fn fmt(e: *Emitter, comptime f: []const u8, args: anytype) ![]const u8 {
+         return std.fmt.allocPrint(e.a, f, args);
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 8fe331fe..3fa5141f 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -172,14 +172,33 @@ pub fn moe(e: *E, L: u32) !void {
+         .{ .i = if (!grouped) 0 else Et },                       .{ .b = grouped },
+     });
+     if (e.o.r1) {
+-        // prune fold args [min_w, topp, scale, min_k, orig, drop, dup] (empty for DSpark); drop = table size
++        // prune fold args [min_w, topp, scale, min_k, orig, drop, dup]; drop = table size (Et).
++        // Selective DSpark pruning (0054): proposal-only, min_k=2, optional anchor protection via arg 22 (anchor_stride).
++        var ds_prune_on = false;
++        var ds_anchor_stride: i64 = 0;
++        if (!backbone) if (e.o.ds_expert_topp) |dtopp| if (dtopp > 0.0 and dtopp < 1.0) {
++            const mode = e.o.ds_expert_topp_mode;
++            const layer_ok = (mode == 3 or mode == 4) or e.ds_moe_final;
++            const protect_anchor = (mode == 1 or mode == 3);
++            if (layer_ok and !(protect_anchor and e.ds_row_stride <= 1)) {
++                ds_prune_on = true;
++                ds_anchor_stride = if (protect_anchor and e.ds_row_stride > 1) e.ds_row_stride else 0;
++            }
++        };
+         const pa: []const Arg = if (backbone and e.o.expert_topp != null) &.{
+             .{ .f = 0.0 }, .{ .f = e.o.expert_topp.? }, .{ .f = scale }, .{ .i = 3 }, .{ .i = 0 }, .{ .i = Et }, .{ .i = 0 },
++        } else if (ds_prune_on) &.{
++            .{ .f = 0.0 }, .{ .f = e.o.ds_expert_topp.? }, .{ .f = scale }, .{ .i = 2 }, .{ .i = 0 }, .{ .i = Et }, .{ .i = 0 },
+         } else &.{};
+         const last = &e.out.items[e.out.items.len - 1];
+-        const more = try e.a.alloc(calls.Named, last.args.len + 1);
++        const extra_n: usize = if (ds_anchor_stride > 0) 3 else 1;
++        const more = try e.a.alloc(calls.Named, last.args.len + extra_n);
+         @memcpy(more[0..last.args.len], last.args);
+         more[last.args.len] = .{ .arg = .{ .list = try e.a.dupe(Arg, pa) } };
++        if (ds_anchor_stride > 0) {
++            more[last.args.len + 1] = .{ .arg = .{ .f = 0.0 } }; // eps (arg 21)
++            more[last.args.len + 2] = .{ .arg = .{ .i = ds_anchor_stride } }; // anchor_stride (arg 22)
++        }
+         last.args = more;
+     } else if (e.o.r1_sig) try e.appendLast(&.{.{ .list = &.{} }}); // the twin's route always takes the prune list
+     if (!fold) {
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index e6fcfc8e..324518cf 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -396,6 +396,12 @@ const Ds = struct {
+             else
+                 try e.glue("exchange_f32", &.{ try e.buf("L.part", .{}, .f32, &.{ n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, n, D }) });
+             try d.site(L, "hc_ffn", "attn");
++            e.ds_moe_final = (i + 1 == blks.len);
++            e.ds_row_stride = d.st.n;
++            defer {
++                e.ds_moe_final = false;
++                e.ds_row_stride = 0;
++            }
+             try moe.moe(e, L);
+             if (i + 1 < blks.len) {
+                 try block_prefetch.dsPrefetchX(e, blks[i + 1]);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 9198f9b5..5fe7ce6a 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -265,7 +265,7 @@ fn pruneArg(c: Call, i: usize) !ops.rg.Prune {
+ 
+ // tf_dsv41_router_gemv_v2.route (router_gemv.cpp / dsv41_rg_route_cuda)
+ pub fn route(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+-    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "X", "W", "B", "pick", "wts", "LG", "cnt", "K", "slots", "scale", "rt", "nw", "ew", "select", "kit", "gid", "gcnt", "gmem", "GE", "group", "prune", "eps" } };
++    const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "X", "W", "B", "pick", "wts", "LG", "cnt", "K", "slots", "scale", "rt", "nw", "ew", "select", "kit", "gid", "gcnt", "gmem", "GE", "group", "prune", "eps", "anchor_stride" } };
+     const x = try c.tensor(0);
+     const w = try c.tensor(1);
+     const lg = try c.tensor(5);
+@@ -289,6 +289,7 @@ pub fn route(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+         .select = @intFromBool(try c.boolean(13, false)),
+         .scale = @floatCast(try c.float(9)),
+         .kit = @intFromBool(try c.boolean(14, false)),
++        .anchor_stride = if (try c.opt(22)) |_| @intCast(try c.int(22)) else 0,
+         .group = @intFromBool(group),
+         .gid = if (group) try c.ptr(15) else 0,
+         .gcnt = if (group) try c.ptr(16) else 0,
+diff --git a/zig/src/families/deepseek_v41/kernels_shapes.zig b/zig/src/families/deepseek_v41/kernels_shapes.zig
+index 913593bb..3a2f6f3e 100644
+--- a/zig/src/families/deepseek_v41/kernels_shapes.zig
++++ b/zig/src/families/deepseek_v41/kernels_shapes.zig
+@@ -299,6 +299,7 @@ pub const rg = struct {
+         select: c_int = 0,
+         scale: f32 = 0,
+         kit: c_int = 0,
++        anchor_stride: c_int = 0,
+         gid: u64 = 0,
+         gcnt: u64 = 0,
+         gmem: u64 = 0,
+@@ -322,7 +323,7 @@ pub const rg = struct {
+ 
+     comptime {
+         std.debug.assert(@sizeOf(Prune) == 32);
+-        std.debug.assert(@offsetOf(Args, "gid") == 96 and @offsetOf(Args, "group") == 128 and @offsetOf(Args, "prune") == 132 and @offsetOf(Args, "eps") == 164 and @sizeOf(Args) == 168);
++        std.debug.assert(@offsetOf(Args, "anchor_stride") == 92 and @offsetOf(Args, "gid") == 96 and @offsetOf(Args, "group") == 128 and @offsetOf(Args, "prune") == 132 and @offsetOf(Args, "eps") == 164 and @sizeOf(Args) == 168);
+     }
+ 
+     pub fn gemvSymbol(comptime rt: u32, comptime nw: u32, comptime ew: u32) [:0]const u8 {
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index fdfb01b7..cc077edf 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -199,7 +199,7 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v11-p0052\x00");
++        h.update("dsv41-calib-v11-p0054\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+@@ -209,6 +209,8 @@ pub const Served = struct {
+         h.update("\x00");
+         const keys = [_][:0]const u8{
+             "TF_DSV41_EXPERT_TOPP",
++            "TF_DSV41_DS_EXPERT_TOPP",
++            "TF_DSV41_DS_EXPERT_TOPP_MODE",
+             "TF_DSV41_X3LD_EPI",
+             "TF_DSV41_X3LD_EPI_PD",
+             "TF_DSV41_X3LD_EPI_SPLIT",
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index 9a989971..a4cd67e0 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -63,6 +63,8 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     }
+     f.opts.l2pf_site_mask = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_L2PF_SITE_MASK", 7));
+     f.opts.ds_l2pf_mask = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_DS_L2PF_MASK", 8));
++    f.opts.ds_expert_topp = try @import("sys").environment.read(?f64, "TF_DSV41_DS_EXPERT_TOPP", null);
++    f.opts.ds_expert_topp_mode = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_DS_EXPERT_TOPP_MODE", 1));
+     f.opts.l2pf_o_no_ix = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_O_NO_IX", false);
+     f.opts.l2pf_f2 = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_F2", false);
+     f.opts.l2pf_engram_late = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_ENGRAM_LATE", true);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index cdb49054..54f567d0 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -118,6 +118,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_GRAPH_FLOOR_GIB", .scope = .dsv41, .kind = .real, .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_GRAPH_COST_MIB", .scope = .dsv41, .kind = .real, .forms = "a finite MiB amount of at least 0" },
+     .{ .name = "TF_DSV41_EXPERT_TOPP", .scope = .dsv41, .kind = .signed_real, .forms = "a finite number" },
++    .{ .name = "TF_DSV41_DS_EXPERT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "selective DSpark MoE top-p threshold in (0, 1) (unset = off)" },
++    .{ .name = "TF_DSV41_DS_EXPERT_TOPP_MODE", .scope = .dsv41, .kind = .u32, .min = 1, .max = 4, .forms = "1=final layer anchor-protected, 2=final layer all, 3=all layers anchor-protected, 4=all layers all" },
+     .{ .name = "TF_DSV41_PREFILL_SHARE", .scope = .dsv41, .kind = .positive_real, .trim = " ", .max = 1, .forms = "a finite share greater than 0 and at most 1" },
+     .{ .name = "TF_DSV41_FLOOR_GIB", .scope = .dsv41, .kind = .positive_real, .trim = " ", .forms = "a finite GiB amount greater than 0" },
+     .{ .name = "TF_DSV41_FLOOR_PF_CHUNK_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+-- 
+2.43.0
+

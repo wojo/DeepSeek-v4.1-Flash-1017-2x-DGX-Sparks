@@ -1,0 +1,212 @@
+From 3c5731cebf19e7adabbbe3f9708e6667071d24bd Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:53:38 +0200
+Subject: [PATCH 41/43] dsv41: first-position 6A Markov rescue on 512 partition
+ union (TF_DSV41_MARKOV_RESCUE)
+
+---
+ zig/kernels/cuda/deepseek_v41/glue.cu         | 84 +++++++++++++++++++
+ zig/src/families/deepseek_v41/dspark_dev.zig  | 17 +++-
+ .../deepseek_v41/kernels_glue_ops.zig         | 34 ++++++++
+ zig/src/families/deepseek_v41/kernels_ops.zig |  3 +
+ 4 files changed, 137 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 8bb6d60e..20709fbb 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -287,6 +287,90 @@ dsv41_ds_cands_merge(const float* __restrict__ lg, long long ld, int V, int k, i
+     }
+ }
+ 
++// First-position 6A Markov rescue (0043): rescores the parts*k (=512) partition union with Markov(anchor, cid)
++// for pos-0 rows (row_ids[r] != noise_tok), then transmits original unmodified base logits (0 extra RoCE, same ABI).
++extern "C" __global__ void __launch_bounds__(512)
++dsv41_ds_cands_merge_markov(const float* __restrict__ lg, long long ld, int V, int k, int id0, int parts,
++                            const unsigned long long* __restrict__ part_keys, float* __restrict__ out,
++                            const long long* __restrict__ row_ids, int noise_tok, int vocab,
++                            const unsigned short* __restrict__ w1, const unsigned short* __restrict__ w2, int R_mk) {
++    __shared__ unsigned long long key_sh[DS_MERGE_MAX];
++    __shared__ float s_w1[512];
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int r = blockIdx.x;
++    const float* row = lg + (long long)r * ld;
++    float* o = out + (long long)r * 2 * k;
++    const int total = parts * k;
++    int m = 1;
++    while (m < total) m <<= 1;
++    const unsigned long long* pk = part_keys + (long long)r * total;
++    for (int i = tid; i < m; i += blockDim.x) key_sh[i] = (i < total) ? pk[i] : 0ull;
++
++    const long long anc64 = row_ids ? row_ids[r] : -1LL;
++    const bool do_mk = (anc64 >= 0 && anc64 < (long long)vocab && (int)anc64 != noise_tok &&
++                        w1 != nullptr && w2 != nullptr && R_mk > 0 && R_mk <= 512);
++    if (do_mk) {
++        const unsigned short* w1row = w1 + anc64 * R_mk;
++        for (int j = tid; j < R_mk; j += blockDim.x) {
++            s_w1[j] = __uint_as_float((unsigned int)w1row[j] << 16);
++        }
++    }
++    __syncthreads();
++
++    if (do_mk) {
++        for (int i = warp; i < total; i += 16) {
++            const unsigned long long kk = key_sh[i];
++            if (kk == 0ull) continue;
++            const int col = (int)(0xFFFFFFFFull - (kk & 0xFFFFFFFFull));
++            const int cid = id0 + col;
++            if (cid < 0 || cid >= vocab) continue;
++            const unsigned short* w2row = w2 + (long long)cid * R_mk;
++            float acc = 0.f;
++            if (R_mk == 256) {
++                const uint4 v4 = *reinterpret_cast<const uint4*>(w2row + lane * 8);
++                const unsigned short* h8 = reinterpret_cast<const unsigned short*>(&v4);
++                const int br = lane * 8;
++#pragma unroll
++                for (int q = 0; q < 8; ++q) acc += s_w1[br + q] * __uint_as_float((unsigned int)h8[q] << 16);
++            } else {
++                for (int j = lane; j < R_mk; j += 32) acc += s_w1[j] * __uint_as_float((unsigned int)w2row[j] << 16);
++            }
++            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
++            if (lane == 0) {
++                key_sh[i] = ds_key(row[col] + acc, col);
++            }
++        }
++        __syncthreads();
++    }
++
++    for (int size = 2; size <= m; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = tid; i < m; i += blockDim.x) {
++                const int j = i ^ stride;
++                if (j > i) {
++                    const bool desc = (i & size) == 0;
++                    const unsigned long long a = key_sh[i], b = key_sh[j];
++                    if (desc ? a < b : a > b) { key_sh[i] = b; key_sh[j] = a; }
++                }
++            }
++            __syncthreads();
++        }
++    }
++    const int c = V < k ? V : k;
++    for (int i = tid; i < k; i += blockDim.x) {
++        if (i < c) {
++            const int col = (int)(0xFFFFFFFFull - (key_sh[i] & 0xFFFFFFFFull));
++            o[i] = row[col];
++            o[k + i] = __int_as_float(id0 + col);
++        } else {
++            o[i] = -__int_as_float(0x7F800000);
++            o[k + i] = __int_as_float(-1);
++        }
++    }
++}
++
+ // pairs[r] = (f64 vals[r], f64 (cols[r] + id0)), a rank's best; one thread a row
+ __global__ void __launch_bounds__(256) pick_pack_kernel(const float* __restrict__ vals, const long long* __restrict__ cols,
+                                                         int n, long long id0, double* __restrict__ pairs) {
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 70ec69f0..3151b353 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -165,7 +165,22 @@ pub const Dev = struct {
+         const send = x.send.ptr + at * 2 * k * 4;
+         const dst = x.gathered.ptr + at * 2 * k * 4 * x.world;
+         const scr = x.cands_scr.ptr + at * 8 * k * 8;
+-        try ops.dsCandidatesFast(try r.tensorAddr(logits_t), V, rows, V, k, x.vocab_lo, scr, send);
++        const rescue_on = blk: {
++            const raw = std.c.getenv("TF_DSV41_MARKOV_RESCUE") orelse break :blk true;
++            const s = std.mem.span(raw);
++            if (s.len == 0) break :blk true;
++            break :blk !(std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "off"));
++        };
++        const row_ids = if (x.active == .graphs and rescue_on) r.addressOf("w.ds.i64") else null;
++        const mw1 = if (row_ids != null) r.weights.get("dspark.markov.w1") else null;
++        const mw2 = if (row_ids != null) r.weights.get("dspark.markov.w2") else null;
++        const vocab_est: usize = V * x.world;
++        const mk_rank: usize = if (mw1 != null and vocab_est > 0 and mw1.?.len == mw2.?.len) mw1.?.len / (2 * vocab_est) else 0;
++        if (row_ids != null and mw1 != null and mw2 != null and mk_rank > 0 and mk_rank <= 512 and mk_rank * 2 * vocab_est == mw1.?.len) {
++            try ops.dsCandidatesFastMarkov(try r.tensorAddr(logits_t), V, rows, V, k, x.vocab_lo, scr, send, row_ids.?, 128799, @intCast(vocab_est), mw1.?.ptr, mw2.?.ptr, @intCast(mk_rank));
++        } else {
++            try ops.dsCandidatesFast(try r.tensorAddr(logits_t), V, rows, V, k, x.vocab_lo, scr, send);
++        }
+         try x.comm.allGather(send, dst, rows * 2 * k, .f32, r.stream.handle);
+         if (x.chain) |ch| try ch.layout(r, x.gathered.ptr, x.world, rows, k, at, try r.tensorAddr(hid_t));
+         // Skip baking 220+ KiB diagnostic DtoH copies into steady-state cached pass graphs when device chain is active.
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index a1f99475..885e1b3f 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -120,6 +120,40 @@ pub fn dsCandidatesFast(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: us
+     try o.go(fm, .{ rows, 1, 1 }, 512, 0, null, &a2);
+ }
+ 
++/// Parallel 2-stage DSpark candidates with 6A first-position Markov rescue (0043).
++pub fn dsCandidatesFastMarkov(o: Ops, lg: u64, ld: usize, rows: usize, V: usize, k: usize, id0: u32, scratch: u64, out: u64, row_ids: u64, noise_tok: u32, vocab: u32, w1: u64, w2: u64, markov_rank: u32) !void {
++    const fp = o.f.ds_cands_part orelse return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
++    const fm = o.f.ds_cands_merge_markov orelse return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
++    if (k < 1 or k > glue.ds_cands_max or V < 1) return error.Shape;
++    if (rows == 0) return;
++    const parts: usize = 8;
++    if (V < 4096 or parts * k > 1024 or scratch == 0) return dsCandidatesFast(o, lg, ld, rows, V, k, id0, scratch, out);
++    var a1: cuda.Args = .{};
++    a1.add(lg);
++    a1.add(@as(i64, @intCast(ld)));
++    a1.add(@as(c_int, @intCast(V)));
++    a1.add(@as(c_int, @intCast(k)));
++    a1.add(@as(c_int, @intCast(parts)));
++    a1.add(scratch);
++    try o.go(fp, .{ parts, rows, 1 }, 256, 0, null, &a1);
++    var a2: cuda.Args = .{};
++    a2.add(lg);
++    a2.add(@as(i64, @intCast(ld)));
++    a2.add(@as(c_int, @intCast(V)));
++    a2.add(@as(c_int, @intCast(k)));
++    a2.add(@as(c_int, @intCast(id0)));
++    a2.add(@as(c_int, @intCast(parts)));
++    a2.add(scratch);
++    a2.add(out);
++    a2.add(row_ids);
++    a2.add(@as(c_int, @intCast(noise_tok)));
++    a2.add(@as(c_int, @intCast(vocab)));
++    a2.add(w1);
++    a2.add(w2);
++    a2.add(@as(c_int, @intCast(markov_rank)));
++    try o.go(fm, .{ rows, 1, 1 }, 512, 0, null, &a2);
++}
++
+ /// DSpark's one-slot statics from the device pick `pick` into "w.ds.i64" / "w.ds.i32" at offsets `off`.
+ pub fn dsStage(o: Ops, pick: u64, nw: usize, s64: u64, s32: u64, n: usize, W: usize, ring: usize, valid: u64, noise: u32, off: [6]i64) !void {
+     const f = o.f.ds_stage orelse return error.Unsupported;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 6d89d88e..6ee4f927 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -61,6 +61,7 @@ pub const Functions = struct {
+     /// glue.cu's parallel 2-stage DSpark candidates (bit-identical to ds_cands)
+     ds_cands_part: ?cuda.Function = null,
+     ds_cands_merge: ?cuda.Function = null,
++    ds_cands_merge_markov: ?cuda.Function = null,
+     /// glue.cu's device pick (TF_DSV41_GREEDY_GPU); null in a fatbin built before it (the pairs merged on the host)
+     pick_pack: ?cuda.Function = null,
+     pick_merge: ?cuda.Function = null,
+@@ -145,6 +146,7 @@ pub const Functions = struct {
+         f.ds_cands = m_glue.function(glue.ds_cands_sym) catch null;
+         f.ds_cands_part = m_glue.function("dsv41_ds_cands_part") catch null;
+         f.ds_cands_merge = m_glue.function("dsv41_ds_cands_merge") catch null;
++        f.ds_cands_merge_markov = m_glue.function("dsv41_ds_cands_merge_markov") catch null;
+         f.pick_pack = m_glue.function(glue.pick_pack_sym) catch null;
+         f.pick_merge = m_glue.function(glue.pick_merge_sym) catch null;
+         f.ds_stage = m_glue.function(glue.ds_stage_sym) catch null;
+@@ -657,6 +659,7 @@ pub const Ops = struct {
+     pub const positions = glue_ops.positions;
+     pub const dsCandidates = glue_ops.dsCandidates;
+     pub const dsCandidatesFast = glue_ops.dsCandidatesFast;
++    pub const dsCandidatesFastMarkov = glue_ops.dsCandidatesFastMarkov;
+     pub const dsStage = glue_ops.dsStage;
+     pub const dsAcceptRows = glue_ops.dsAcceptRows;
+     pub const dsStageRows = glue_ops.dsStageRows;
+-- 
+2.43.0
+

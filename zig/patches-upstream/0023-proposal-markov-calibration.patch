@@ -1,0 +1,153 @@
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index 0cb01753..91b7234d 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -973,7 +973,8 @@ dsv41_draft_chain(const float* __restrict__ gathered, int W, int k, int n, int g
+                   const unsigned short* __restrict__ hid, const float* __restrict__ cw,
+                   int D, int R, int has_conf,
+                   const dsv41_sampling_gpu::DraftChainSlot* __restrict__ slots,
+-                  int* __restrict__ out_draft, float* __restrict__ out_conf, float* __restrict__ out_margin) {
++                  int* __restrict__ out_draft, float* __restrict__ out_conf, float* __restrict__ out_margin,
++                  float alpha, float beta) {
+     using namespace dsv41_sampling_gpu;
+     __shared__ float s_w1[512];
+     __shared__ float s_hp[16];
+@@ -1065,7 +1066,7 @@ dsv41_draft_chain(const float* __restrict__ gathered, int W, int k, int n, int g
+                 for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);
+                 if (lane == 0) {
+                     s_id[c_idx] = cid;
+-                    s_z[c_idx] = base_val + acc;
++                    s_z[c_idx] = (alpha == 1.0f && beta == 1.0f) ? (base_val + acc) : (alpha * base_val + beta * acc);
+                 }
+             }
+         }
+diff --git a/zig/src/families/deepseek_v41/draft/dspark.zig b/zig/src/families/deepseek_v41/draft/dspark.zig
+index 11218bc5..f8f5f608 100644
+--- a/zig/src/families/deepseek_v41/draft/dspark.zig
++++ b/zig/src/families/deepseek_v41/draft/dspark.zig
+@@ -145,8 +145,31 @@ pub const Markov = struct {
+ const vlanes = 8;
+ const V = @Vector(vlanes, f32);
+ 
++pub const ProposalCal = struct {
++    alpha: f32 = 1.0,
++    beta: f32 = 1.0,
++    top_p: f64 = 0.0, // 0 = unchanged target top_p
++};
++
++var prop_cal_cached: ?ProposalCal = null;
++
++pub fn proposalCalibration() ProposalCal {
++    if (prop_cal_cached) |c| return c;
++    const env = @import("sys").environment;
++    const a: f64 = env.read(f64, "TF_DSV41_DRAFT_ALPHA", 1.0) catch 1.0;
++    const b: f64 = env.read(f64, "TF_DSV41_DRAFT_BETA", 1.0) catch 1.0;
++    const tp: f64 = env.read(f64, "TF_DSV41_DRAFT_TOPP", 0.0) catch 0.0;
++    const c: ProposalCal = .{ .alpha = @floatCast(a), .beta = @floatCast(b), .top_p = tp };
++    prop_cal_cached = c;
++    return c;
++}
++
+ /// z = base + Markov bias after `prev` (-inf where id < 0); candidates in vector lanes, each in rank order: same bits.
+ pub fn markovZ(m: Markov, ids: []const i32, base: []const f32, prev: u32, z: []f32) void {
++    markovZScaled(m, ids, base, prev, z, 1.0, 1.0);
++}
++
++pub fn markovZScaled(m: Markov, ids: []const i32, base: []const f32, prev: u32, z: []f32, alpha: f32, beta: f32) void {
+     const a = m.w1[@as(usize, prev) * m.rank ..][0..m.rank];
+     var c0: usize = 0;
+     while (c0 < ids.len) : (c0 += vlanes) {
+@@ -165,7 +188,7 @@ pub fn markovZ(m: Markov, ids: []const i32, base: []const f32, prev: u32, z: []f
+         const sums: [vlanes]f32 = acc;
+         for (0..nc) |j| {
+             const id = ids[c0 + j];
+-            z[c0 + j] = if (id < 0) -std.math.inf(f32) else base[c0 + j] + sums[j];
++            z[c0 + j] = if (id < 0) -std.math.inf(f32) else if (alpha == 1.0 and beta == 1.0) base[c0 + j] + sums[j] else alpha * base[c0 + j] + beta * sums[j];
+         }
+     }
+ }
+@@ -206,11 +229,14 @@ pub fn chain(scratch: Allocator, m: Markov, ids: []const i32, base: []const f32,
+     const hp = try scratch.alloc(f32, drafts.len);
+     defer scratch.free(hp);
+     if (hid != null and m.conf != null) m.hidDots(hid.?[0 .. d * drafts.len], drafts.len, hp);
++    const prop = proposalCalibration();
++    var p_eff = params;
++    if (p_eff.sampled and p_eff.top_p > 0.0 and p_eff.top_p < 1.0 and prop.top_p > 0.0) p_eff.top_p = prop.top_p;
+     var prev = anchor;
+     for (drafts, conf, 0..) |*t, *q, i| {
+         const row_ids = ids[i * c ..][0..c];
+-        markovZ(m, row_ids, base[i * c ..][0..c], prev, z);
+-        const tok = (try pick(scratch, row_ids, z, params.pos0 + i, params.sampling())) orelse prev;
++        markovZScaled(m, row_ids, base[i * c ..][0..c], prev, z, prop.alpha, prop.beta);
++        const tok = (try pick(scratch, row_ids, z, p_eff.pos0 + i, p_eff.sampling())) orelse prev;
+         q.* = if (hid != null) m.confidenceAfter(hp[i], d, prev) else 0.5;
+         t.* = tok;
+         prev = tok;
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 9b9a6fae..824f4327 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -486,7 +486,9 @@ pub const Chain = struct {
+         const s = r.stream.handle;
+         const SlotT = dk.sampling.Functions.DraftChainSlot;
+         const hs: []SlotT = @alignCast(std.mem.bytesAsSlice(SlotT, x.slots_host.?.bytes[0 .. S * @sizeOf(SlotT)]));
++        const prop = dspark.proposalCalibration();
+         for (anchors, params, 0..) |an, p, j| {
++            const eff_top_p = if (p.sampled and p.top_p > 0.0 and p.top_p < 1.0 and prop.top_p > 0.0) prop.top_p else p.top_p;
+             hs[j] = .{
+                 .seed = p.seed,
+                 .pos0 = p.pos0,
+@@ -494,7 +496,7 @@ pub const Chain = struct {
+                 .top_k = @intCast(p.top_k),
+                 .sampled = @intFromBool(p.sampled),
+                 .temp = p.temperature,
+-                .top_p = p.top_p,
++                .top_p = eff_top_p,
+                 .min_p = p.min_p,
+             };
+         }
+@@ -507,7 +509,7 @@ pub const Chain = struct {
+         const out_draft = out_base;
+         const out_conf = out_base + 4 * m_stride;
+         const out_margin = out_base + 8 * m_stride;
+-        try x.cuda_fns.?.draftChain(r.stream, gathered, world, k, x.n, group, S, w1, w2, x.bufs[2].ptr, cw, x.hidden, cfg.dspark_markov_rank, x.conf, x.slots_dev.?.ptr, out_draft, out_conf, out_margin);
++        try x.cuda_fns.?.draftChain(r.stream, gathered, world, k, x.n, group, S, w1, w2, x.bufs[2].ptr, cw, x.hidden, cfg.dspark_markov_rank, x.conf, x.slots_dev.?.ptr, out_draft, out_conf, out_margin, prop.alpha, prop.beta);
+         const res = x.results();
+         try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(res.draft.ptr), out_base, 12 * m_stride, s), "cuMemcpyDtoHAsync");
+     }
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 013bdee6..92ef3e7d 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -298,7 +298,7 @@ pub const Functions = struct {
+         try cuda.launch.launch(nf.choose_packed, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
+-    pub fn draftChain(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, k: usize, n: usize, group: usize, S: usize, w1: u64, w2: u64, hid: u64, cw: u64, D: usize, R: usize, has_conf: bool, slots_dev: u64, out_draft: u64, out_conf: u64, out_margin: u64) !void {
++    pub fn draftChain(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, k: usize, n: usize, group: usize, S: usize, w1: u64, w2: u64, hid: u64, cw: u64, D: usize, R: usize, has_conf: bool, slots_dev: u64, out_draft: u64, out_conf: u64, out_margin: u64, alpha: f32, beta: f32) !void {
+         const dc = f.draft_chain_fn orelse return error.NoDraftChain;
+         var args: cuda.Args = .{};
+         args.add(gathered);
+@@ -318,6 +318,8 @@ pub const Functions = struct {
+         args.add(out_draft);
+         args.add(out_conf);
+         args.add(out_margin);
++        args.add(alpha);
++        args.add(beta);
+         try cuda.launch.launch(dc, .{ .grid = .{ .x = @intCast(S), .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &args);
+     }
+ 
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 38c9a937..b14976ad 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -18,6 +18,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_L2PF_SITE_MASK", .scope = .dsv41, .kind = .u32, .min = 0, .max = 7, .forms = "bitmask 0..7 (bit0=o, bit1=f, bit2=x)" },
+     .{ .name = "TF_DSV41_L2PF_O_NO_IX", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_L2PF_F2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_DRAFT_ALPHA", .scope = .dsv41, .kind = .positive_real, .forms = "a positive finite proposal base-logit scale (default 1.0)" },
++    .{ .name = "TF_DSV41_DRAFT_BETA", .scope = .dsv41, .kind = .real, .forms = "a finite proposal Markov-bias scale >= 0 (default 1.0)" },
++    .{ .name = "TF_DSV41_DRAFT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "0 (use target top_p) or draft proposal nucleus in (0, 1]" },
+     .{ .name = "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_DRAFT_CHAIN_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MARGIN_CAL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

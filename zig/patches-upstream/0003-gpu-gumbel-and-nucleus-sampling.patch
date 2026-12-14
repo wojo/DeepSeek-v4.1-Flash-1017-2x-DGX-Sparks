@@ -1,0 +1,914 @@
+diff --git a/zig/kernels/cuda/deepseek_v41/sampling.cu b/zig/kernels/cuda/deepseek_v41/sampling.cu
+index e8cc5239..2d8a231a 100644
+--- a/zig/kernels/cuda/deepseek_v41/sampling.cu
++++ b/zig/kernels/cuda/deepseek_v41/sampling.cu
+@@ -150,3 +150,377 @@ dsv41_sampling_stats_fin(const float* __restrict__ pmax, const double* __restric
+     out[2 * i] = (double)row_max(pmax + i * chunks, chunks);
+     out[2 * i + 1] = s;
+ }
++
++// GPU exact keyed Gumbel-Max (full-vocab T>0, top_k=0, top_p>=1) and GPU nucleus choose (T>0, top_k=0, 0<top_p<1).
++// Compiled with --fmad=false, matching lanes/sampling.zig and serve/sampling.zig bit for bit.
++namespace dsv41_sampling_gpu {
++
++constexpr int NT = 256;
++constexpr int NUC_MAX = 2048;
++
++struct GumbelRowParam {
++    unsigned long long seed;
++    unsigned long long pos;
++    double temp;
++    double min_p;
++};
++
++struct NucleusRowParam {
++    unsigned long long seed;
++    unsigned long long pos;
++    double temp;
++    double top_p;
++    double min_p;
++    int count;
++    int pad_;
++};
++
++struct GumbelPair {
++    double score;
++    unsigned long long key;
++};
++
++__device__ __forceinline__ unsigned long long gb_mix(unsigned long long x) {
++    x ^= x >> 30;
++    x *= 0xBF58476D1CE4E5B9ull;
++    x ^= x >> 27;
++    x *= 0x94D049BB133111EBull;
++    return x ^ (x >> 31);
++}
++
++__device__ __forceinline__ unsigned long long gb_key_base(unsigned long long seed, unsigned long long pos) {
++    unsigned long long x = gb_mix(seed + 0x9E3779B97F4A7C15ull);
++    return gb_mix(x ^ (pos * 0xD1B54A32D192ED03ull));
++}
++
++__device__ __forceinline__ double gb_uniform(unsigned long long base, unsigned long long id) {
++    unsigned long long x = gb_mix(base ^ id);
++    return (double)(x >> 11) * 0x1p-53 + 0x1p-54;
++}
++
++__device__ __forceinline__ unsigned long long gb_logit_key(float v, unsigned int id) {
++    const unsigned int bits = __float_as_uint(v + 0.0f);
++    const unsigned int mono = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
++    return ((unsigned long long)mono << 32) | (0xFFFFFFFFull - (unsigned long long)id);
++}
++
++__device__ __forceinline__ float gb_key_val(unsigned long long k) {
++    const unsigned int mono = (unsigned int)(k >> 32);
++    return __uint_as_float((mono & 0x80000000u) ? (mono & 0x7FFFFFFFu) : ~mono);
++}
++
++__device__ __forceinline__ bool gb_better(double sc_a, unsigned long long key_a, bool has_a,
++                                          double sc_b, unsigned long long key_b, bool has_b) {
++    if (!has_a) return false;
++    if (!has_b) return true;
++    return (sc_a > sc_b) || (sc_a == sc_b && key_a > key_b);
++}
++
++}  // namespace dsv41_sampling_gpu
++
++// Reduce per-rank chunk maxima (from dsv41_sampling_stats_max) to one float per row.
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_sampling_max_fin(const float* __restrict__ pmax, int chunks, float* __restrict__ out) {
++    if (threadIdx.x != 0) return;
++    const long long i = blockIdx.x;
++    float m = -__int_as_float(0x7F800000);
++    for (int j = 0; j < chunks; ++j) {
++        const float v = pmax[i * chunks + j];
++        if (v > m) m = v;
++    }
++    out[i] = m;
++}
++
++// Merge gathered per-rank row maxima [W][rows] into global_max[rows].
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_sampling_max_merge(const float* __restrict__ gmax, int W, int rows, float* __restrict__ out) {
++    if (threadIdx.x != 0) return;
++    const long long r = blockIdx.x;
++    float m = -__int_as_float(0x7F800000);
++    for (int w = 0; w < W; ++w) {
++        const float v = gmax[(long long)w * rows + r];
++        if (v > m) m = v;
++    }
++    out[r] = m;
++}
++
++// Split full-vocab Gumbel-Max across all SMs: grid=(chunks, rows, 1), block=256.
++// Writes GumbelPair { score, key } to part[row * chunks + chunk_idx].
++extern "C" __global__ void __launch_bounds__(dsv41_sampling_gpu::NT)
++dsv41_sampling_gumbel_chunk(const float* __restrict__ lg, long long ld, int C, int chunk, int id0,
++                            const dsv41_sampling_gpu::GumbelRowParam* __restrict__ params,
++                            const float* __restrict__ global_max,
++                            dsv41_sampling_gpu::GumbelPair* __restrict__ part) {
++    using namespace dsv41_sampling_gpu;
++    __shared__ double s_sc[NT / 32];
++    __shared__ unsigned long long s_key[NT / 32];
++    __shared__ int s_has[NT / 32];
++
++    const int r = blockIdx.y;
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const GumbelRowParam pr = params[r];
++    const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++    const bool use_minp = (pr.min_p > 0.0 && global_max != nullptr);
++    const double floor_val = use_minp ? ((double)global_max[r] / tt + log(pr.min_p))
++                                      : -__longlong_as_double(0x7FF0000000000000LL);
++    const unsigned long long base = gb_key_base(pr.seed, pr.pos);
++
++    const float* row = lg + (long long)r * ld;
++    const int c0 = blockIdx.x * chunk;
++    const int c1 = min(C, c0 + chunk);
++
++    double best_sc = -__longlong_as_double(0x7FF0000000000000LL);
++    unsigned long long best_key = 0ull;
++    bool best_has = false;
++
++    for (int c = c0 + tid; c < c1; c += NT) {
++        const float vf = row[c];
++        const double x = (double)vf / tt;
++        if (use_minp && x < floor_val) continue;
++        const unsigned int id = (unsigned int)(id0 + c);
++        const double sc = x - log(-log(gb_uniform(base, (unsigned long long)id)));
++        const unsigned long long k = gb_logit_key(vf, id);
++        if (gb_better(sc, k, true, best_sc, best_key, best_has)) {
++            best_sc = sc;
++            best_key = k;
++            best_has = true;
++        }
++    }
++
++    for (int o = 16; o > 0; o >>= 1) {
++        const double osc = __shfl_xor_sync(0xFFFFFFFFu, best_sc, o);
++        const unsigned long long okey = __shfl_xor_sync(0xFFFFFFFFu, best_key, o);
++        const int ohas = __shfl_xor_sync(0xFFFFFFFFu, best_has ? 1 : 0, o);
++        if (gb_better(osc, okey, ohas != 0, best_sc, best_key, best_has)) {
++            best_sc = osc;
++            best_key = okey;
++            best_has = true;
++        }
++    }
++    if (lane == 0) {
++        s_sc[warp] = best_sc;
++        s_key[warp] = best_key;
++        s_has[warp] = best_has ? 1 : 0;
++    }
++    __syncthreads();
++
++    if (warp == 0) {
++        double wsc = (lane < NT / 32) ? s_sc[lane] : -__longlong_as_double(0x7FF0000000000000LL);
++        unsigned long long wkey = (lane < NT / 32) ? s_key[lane] : 0ull;
++        bool whas = (lane < NT / 32) ? (s_has[lane] != 0) : false;
++        for (int o = 16; o > 0; o >>= 1) {
++            const double osc = __shfl_xor_sync(0xFFFFFFFFu, wsc, o);
++            const unsigned long long okey = __shfl_xor_sync(0xFFFFFFFFu, wkey, o);
++            const int ohas = __shfl_xor_sync(0xFFFFFFFFu, whas ? 1 : 0, o);
++            if (gb_better(osc, okey, ohas != 0, wsc, wkey, whas)) {
++                wsc = osc;
++                wkey = okey;
++                whas = true;
++            }
++        }
++        if (lane == 0) {
++            const long long idx = (long long)r * gridDim.x + blockIdx.x;
++            part[idx].score = whas ? wsc : -__longlong_as_double(0x7FF0000000000000LL);
++            part[idx].key = whas ? wkey : 0ull;
++        }
++    }
++}
++
++// Finalize per-rank chunk winners into local_best[rows] (16 B per row, ready for 2*rows f64 allGather).
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_sampling_gumbel_fin(const dsv41_sampling_gpu::GumbelPair* __restrict__ part, int chunks,
++                          dsv41_sampling_gpu::GumbelPair* __restrict__ out) {
++    using namespace dsv41_sampling_gpu;
++    if (threadIdx.x != 0) return;
++    const long long r = blockIdx.x;
++    const GumbelPair* row = part + r * chunks;
++    double best_sc = row[0].score;
++    unsigned long long best_key = row[0].key;
++    bool best_has = (best_key != 0ull) || (best_sc > -__longlong_as_double(0x7FF0000000000000LL));
++    for (int j = 1; j < chunks; ++j) {
++        const double sc = row[j].score;
++        const unsigned long long k = row[j].key;
++        const bool has = (k != 0ull) || (sc > -__longlong_as_double(0x7FF0000000000000LL));
++        if (gb_better(sc, k, has, best_sc, best_key, best_has)) {
++            best_sc = sc;
++            best_key = k;
++            best_has = true;
++        }
++    }
++    out[r].score = best_sc;
++    out[r].key = best_key;
++}
++
++// Merge gathered [W][rows] GumbelPairs into chosen token ids [rows] (int64).
++extern "C" __global__ void __launch_bounds__(32)
++dsv41_sampling_gumbel_merge(const dsv41_sampling_gpu::GumbelPair* __restrict__ gathered, int W, int rows,
++                            long long* __restrict__ out) {
++    using namespace dsv41_sampling_gpu;
++    if (threadIdx.x != 0) return;
++    const long long r = blockIdx.x;
++    double best_sc = gathered[r].score;
++    unsigned long long best_key = gathered[r].key;
++    bool best_has = (best_key != 0ull) || (best_sc > -__longlong_as_double(0x7FF0000000000000LL));
++    for (int w = 1; w < W; ++w) {
++        const GumbelPair p = gathered[(long long)w * rows + r];
++        const bool has = (p.key != 0ull) || (p.score > -__longlong_as_double(0x7FF0000000000000LL));
++        if (gb_better(p.score, p.key, has, best_sc, best_key, best_has)) {
++            best_sc = p.score;
++            best_key = p.key;
++            best_has = true;
++        }
++    }
++    out[r] = (long long)(0xFFFFFFFFull - (best_key & 0xFFFFFFFFull));
++}
++
++// Exact GPU nucleus choose (T>0, top_k=0, 0<top_p<1) from gathered [W][n][2k] + stats [W][n][2].
++// Writes out_dev[r] (always valid token id for speculative after_sample) and out_status[r] (token id, or -1 if wholeRow fallback needed).
++extern "C" __global__ void __launch_bounds__(dsv41_sampling_gpu::NT)
++dsv41_sampling_nucleus_choose(const float* __restrict__ g, const double* __restrict__ stats,
++                              int W, int n, int k,
++                              const dsv41_sampling_gpu::NucleusRowParam* __restrict__ params,
++                              long long* __restrict__ out_dev,
++                              long long* __restrict__ out_status) {
++    using namespace dsv41_sampling_gpu;
++    __shared__ unsigned long long keys[NUC_MAX];
++    __shared__ int s_keep;
++    __shared__ double s_sc[NT / 32];
++    __shared__ int s_idx[NT / 32];
++
++    const int r = blockIdx.x;
++    const int t = threadIdx.x;
++    const int C = W * k;
++    if (C > NUC_MAX) {
++        if (t == 0) { out_dev[r] = 0; out_status[r] = -1; }
++        return;
++    }
++
++    for (int i = t; i < C; i += NT) {
++        const int w = i / k;
++        const int j = i - w * k;
++        const float* row = g + ((long long)w * n + r) * 2 * k;
++        const unsigned int id = __float_as_uint(row[k + j]);
++        keys[i] = gb_logit_key(row[j], id);
++    }
++    int m = 1;
++    while (m < C) m <<= 1;
++    for (int i = C + t; i < m; i += NT) keys[i] = 0ull;
++    __syncthreads();
++
++    for (int size = 2; size <= m; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = t; i < m; i += NT) {
++                const int j = i ^ stride;
++                if (j > i) {
++                    const bool desc = (i & size) == 0;
++                    const unsigned long long a = keys[i], b = keys[j];
++                    if (desc ? a < b : a > b) { keys[i] = b; keys[j] = a; }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    const NucleusRowParam pr = params[r];
++    const int n_cand = (pr.count > 0 && pr.count < C) ? pr.count : C;
++    const double tt = pr.temp > 1e-6 ? pr.temp : 1e-6;
++
++    if (t == 0) {
++        int keep = -1;
++        const double neg_inf = -__longlong_as_double(0x7FF0000000000000LL);
++        double max_m = neg_inf;
++        for (int w = 0; w < W; ++w) {
++            const double sm = stats[2 * ((long long)w * n + r)];
++            if (sm > max_m) max_m = sm;
++        }
++        double z = 0.0;
++        for (int w = 0; w < W; ++w) {
++            const double sm = stats[2 * ((long long)w * n + r)];
++            const double ss = stats[2 * ((long long)w * n + r) + 1];
++            if (sm != neg_inf) z += ss * exp(sm / tt - max_m / tt);
++        }
++        const double top = (double)gb_key_val(keys[0]);
++        if (n_cand >= 2 && isfinite(top) && isfinite(z) && z > 0.0 && top == max_m) {
++            const double s0 = top / tt;
++            double cum = 0.0;
++            int below = 0;
++            bool ok = true;
++            for (int j = 0; j < n_cand; ++j) {
++                const double x = (double)gb_key_val(keys[j]) / tt;
++                cum += exp(x - s0) / z;
++                if (fabs(cum - pr.top_p) <= 1e-9) { ok = false; break; }
++                if (cum < pr.top_p) below++;
++            }
++            if (ok) {
++                int kp = below + 1;
++                if (kp < n_cand && gb_key_val(keys[kp - 1]) > gb_key_val(keys[n_cand - 1])) {
++                    if (pr.min_p > 0.0) {
++                        const double floor_val = s0 + log(pr.min_p);
++                        int okc = 0;
++                        for (int j = 0; j < n_cand; ++j) {
++                            if ((double)gb_key_val(keys[j]) / tt >= floor_val) okc++;
++                        }
++                        if (okc < kp) kp = okc;
++                    }
++                    keep = kp > 1 ? kp : 1;
++                }
++            }
++        }
++        s_keep = keep;
++    }
++    __syncthreads();
++
++    const int keep = s_keep;
++    if (keep < 0) {
++        if (t == 0) {
++            out_dev[r] = (long long)(0xFFFFFFFFull - (keys[0] & 0xFFFFFFFFull));
++            out_status[r] = -1;
++        }
++        return;
++    }
++
++    const unsigned long long base = gb_key_base(pr.seed, pr.pos);
++    double best_sc = -__longlong_as_double(0x7FF0000000000000LL);
++    int best_j = keep;
++    for (int j = t; j < keep; j += NT) {
++        const unsigned long long kk = keys[j];
++        const unsigned long long id = 0xFFFFFFFFull - (kk & 0xFFFFFFFFull);
++        const double sc = (double)gb_key_val(kk) / tt - log(-log(gb_uniform(base, id)));
++        if (best_j == keep || sc > best_sc || (sc == best_sc && j < best_j)) {
++            best_sc = sc;
++            best_j = j;
++        }
++    }
++    for (int o = 16; o > 0; o >>= 1) {
++        const double osc = __shfl_xor_sync(0xFFFFFFFFu, best_sc, o);
++        const int oj = __shfl_xor_sync(0xFFFFFFFFu, best_j, o);
++        if (oj < keep && (best_j == keep || osc > best_sc || (osc == best_sc && oj < best_j))) {
++            best_sc = osc;
++            best_j = oj;
++        }
++    }
++    const int lane = t & 31;
++    const int warp = t >> 5;
++    if (lane == 0) { s_sc[warp] = best_sc; s_idx[warp] = best_j; }
++    __syncthreads();
++
++    if (warp == 0) {
++        double wsc = (lane < NT / 32) ? s_sc[lane] : -__longlong_as_double(0x7FF0000000000000LL);
++        int wj = (lane < NT / 32) ? s_idx[lane] : keep;
++        for (int o = 16; o > 0; o >>= 1) {
++            const double osc = __shfl_xor_sync(0xFFFFFFFFu, wsc, o);
++            const int oj = __shfl_xor_sync(0xFFFFFFFFu, wj, o);
++            if (oj < keep && (wj == keep || osc > wsc || (osc == wsc && oj < wj))) {
++                wsc = osc;
++                wj = oj;
++            }
++        }
++        if (lane == 0) {
++            const long long tok = (long long)(0xFFFFFFFFull - (keys[wj] & 0xFFFFFFFFull));
++            out_dev[r] = tok;
++            out_status[r] = tok;
++        }
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/batch_target.zig b/zig/src/families/deepseek_v41/batch_target.zig
+index b9a07e05..423421ce 100644
+--- a/zig/src/families/deepseek_v41/batch_target.zig
++++ b/zig/src/families/deepseek_v41/batch_target.zig
+@@ -42,10 +42,13 @@ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32
+         var greedy_rows = false;
+         for (segments[rg[0]..rg[1]]) |sg| greedy_rows = greedy_rows or !samp.sampled(sg.sampling);
+         if (greedy_rows) try b.f.greedy(picks[0..n]);
+-        // TF_DSV41_SAMP_BATCH: the forward's keyed segments in one sampler call (two or more), others one each
++        // TF_DSV41_SAMP_BATCH: batch keyed segments (either candidates/nucleus or GPU full-vocab Gumbel-Max)
+         var many: [16]samp.Seg = undefined;
+         var nm: usize = 0;
++        var gmany: [16]samp.Seg = undefined;
++        var ngm: usize = 0;
+         var batched: [16]bool = @splat(false);
++        var gbatched: [16]bool = @splat(false);
+         if (sampler) |x| if (x.batch) {
+             var a: usize = 0;
+             for (segments[rg[0]..rg[1]], choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
+@@ -53,15 +56,20 @@ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32
+                     many[nm] = .{ .row0 = @intCast(a), .n = @intCast(sg.tokens.len), .s = sg.sampling.?, .positions = sg.draws, .out = ch[0..sg.tokens.len] };
+                     batched[i] = true;
+                     nm += 1;
++                } else if (samp.sampled(sg.sampling) and x.batchableGumbel(sg.sampling.?)) {
++                    gmany[ngm] = .{ .row0 = @intCast(a), .n = @intCast(sg.tokens.len), .s = sg.sampling.?, .positions = sg.draws, .out = ch[0..sg.tokens.len] };
++                    gbatched[i] = true;
++                    ngm += 1;
+                 }
+                 a += sg.tokens.len;
+             }
+             if (nm >= 2) try x.chooseSegments(many[0..nm]) else batched = @splat(false);
++            if (ngm >= 2) try x.chooseSegments(gmany[0..ngm]) else gbatched = @splat(false);
+         };
+         var a: usize = 0;
+         for (segments[rg[0]..rg[1]], choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
+             const rows = ch[0..sg.tokens.len];
+-            if (batched[i]) {} else if (samp.sampled(sg.sampling))
++            if (batched[i] or gbatched[i]) {} else if (samp.sampled(sg.sampling))
+                 try sampler.?.choose(@intCast(a), @intCast(rows.len), sg.sampling.?, sg.draws, rows)
+             else
+                 @memcpy(rows, picks[a..][0..rows.len]);
+diff --git a/zig/src/families/deepseek_v41/sampling_gpu.zig b/zig/src/families/deepseek_v41/sampling_gpu.zig
+index f8516b70..4e50e152 100644
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -32,6 +32,9 @@ pub const GpuSampler = struct {
+     pinned: ?cuda.HostBuffer = null,
+     done: ?cuda.Event = null,
+     chosen: ?cuda.DeviceBuffer = null,
++    status_dev: ?cuda.DeviceBuffer = null,
++    params_dev: ?cuda.DeviceBuffer = null,
++    gpu_bufs: [4]?cuda.DeviceBuffer = @splat(null),
+     /// TF_DSV41_SAMP_BATCH=1 (rank 0 decides): a forward's keyed segments in one call, one gather a forward
+     batch: bool = false,
+     /// the batched call's per-segment device-choice start (null: none), for its hook
+@@ -59,11 +62,19 @@ pub const GpuSampler = struct {
+         return @import("sys").environment.read(bool, "TF_DSV41_SAMP_BATCH", false) catch return error.BadSampBatch;
+     }
+ 
+-    /// Whether `chooseSegments` takes a segment under `s` (sampling_pipe.Pipe.batchable, with the knob on).
++    /// Whether `chooseSegments` takes a segment under `s`: a keyed candidates-path row or GPU full-vocab Gumbel-Max.
+     pub fn batchable(x: *const GpuSampler, s: Sampling) bool {
+         return x.batch and x.p.batchable(s);
+     }
+ 
++    pub fn batchableGumbel(x: *const GpuSampler, s: Sampling) bool {
++        return x.batch and isFullGumbel(s) and x.canGpuGumbel();
++    }
++
++    pub fn canGpuGumbel(x: *const GpuSampler) bool {
++        return x.gpu.fns.gpu_pick != null and x.gpu.fns.split != null;
++    }
++
+     /// The most segments one op_sample_many carries.
+     pub const max_segments = 16;
+     const seg_words = 8;
+@@ -76,7 +87,7 @@ pub const GpuSampler = struct {
+         msg[0] = fwd.Forward.op_sample_many;
+         msg[1] = @intCast(segs.len);
+         for (segs, 0..) |g, i| {
+-            if (x.f.after_sample != null) if (g.positions) |ps| if (consecutive(ps[0..g.n])) {
++            if (g.positions) |ps| if (consecutive(ps[0..g.n])) {
+                 pos0[i] = ps[0];
+             };
+             const o = opOf(g.row0, g.n, g.s);
+@@ -96,6 +107,29 @@ pub const GpuSampler = struct {
+         x.seg_pos0 = pos0;
+         defer x.seg_pos0 = &.{};
+         for (segs) |sg| x.note(sg.s, true);
++        if (x.canGpuGumbel()) {
++            var all_gumbel = true;
++            for (segs, pos0) |sg, p0| {
++                if (p0 == null or !isFullGumbel(sg.s)) {
++                    all_gumbel = false;
++                    break;
++                }
++            }
++            if (all_gumbel) return x.runGumbelSegments(lg, segs, pos0);
++        }
++        if (x.gpu.fns.gpu_pick != null) {
++            var all_nuc = true;
++            const W: usize = f.comm.world();
++            for (segs, pos0) |sg, p0| {
++                const cnt = pipe.countOf(sg.s, x.p.vocab, x.p.nucleus);
++                const k = @min(cnt, x.p.min_cols);
++                if (p0 == null or !isNucleusRow(sg.s) or !x.p.batchable(sg.s) or W * k > 2048) {
++                    all_nuc = false;
++                    break;
++                }
++            }
++            if (all_nuc) return x.runNucleusSegments(lg, segs, pos0);
++        }
+         try x.p.chooseSegments(x.gpu.device(), lg, segs, .{ .ctx = x, .run = segGather });
+         if (x.p.whole_rows > 0) std.log.scoped(.dsv41).debug("sampling: {d} rows taken whole ({d} segments)", .{ x.p.whole_rows, segs.len });
+     }
+@@ -162,24 +196,181 @@ pub const GpuSampler = struct {
+             x.chosen = null;
+             x.chosen = try cuda.DeviceBuffer.alloc(r.d, @max(8 * n, 1024));
+         }
++        if (x.status_dev == null or x.status_dev.?.len < 8 * n) {
++            if (x.status_dev) |*b| b.free();
++            x.status_dev = null;
++            x.status_dev = try cuda.DeviceBuffer.alloc(r.d, @max(8 * n, 1024));
++        }
++        if (x.params_dev == null or x.params_dev.?.len < 64 * n) {
++            if (x.params_dev) |*b| b.free();
++            x.params_dev = null;
++            x.params_dev = try cuda.DeviceBuffer.alloc(r.d, @max(64 * n, 4096));
++        }
+         if (x.done == null) x.done = try cuda.Event.init(r.d, false);
+     }
+ 
++    fn gpuScratch(x: *GpuSampler, slot: usize, bytes: usize) !u64 {
++        const r = x.f.runner;
++        const b = &x.gpu_bufs[slot];
++        if (b.* == null or b.*.?.len < bytes) {
++            if (b.*) |*old| old.free();
++            b.* = null;
++            b.* = try cuda.DeviceBuffer.alloc(r.d, @max(bytes, 4096));
++        }
++        return b.*.?.ptr;
++    }
++
++    fn runGumbelSegments(x: *GpuSampler, lg: u64, segs: []const pipe.Pipe.Seg, pos0: []const ?u64) !void {
++        const f = x.f;
++        const r = f.runner;
++        const stream = r.stream;
++        const W: usize = f.comm.world();
++        const V: usize = x.p.V;
++        const id0: u32 = x.p.lo orelse @intCast(f.comm.rank() * V);
++        const r0: usize = segs[0].row0;
++        var end: usize = r0;
++        var any_minp = false;
++        for (segs) |g| {
++            end = @max(end, @as(usize, g.row0) + g.n);
++            if (g.s.min_p > 0) any_minp = true;
++        }
++        const n = end - r0;
++        const GParam = @import("dsv41_kernels").sampling.Functions.GumbelRowParam;
++        const pbytes = @sizeOf(GParam) * n;
++        const hbytes = std.mem.alignForward(usize, pbytes, 16) + 8 * n;
++        try x.ensureDevice(hbytes, n);
++        const hp: []GParam = @alignCast(std.mem.bytesAsSlice(GParam, x.pinned.?.bytes[0..pbytes]));
++        for (hp) |*p| p.* = .{ .seed = 0, .pos = 0, .temp = 1.0, .min_p = 0.0 };
++        for (segs, pos0) |g, p0_opt| {
++            const p0 = p0_opt.?;
++            const off = g.row0 - r0;
++            for (0..g.n) |i| {
++                hp[off + i] = .{ .seed = g.s.seed, .pos = p0 +% i, .temp = g.s.temperature, .min_p = g.s.min_p };
++            }
++        }
++        try cuda.DeviceBuffer.uploadAsync(x.params_dev.?, 0, std.mem.sliceAsBytes(hp), stream.handle);
++        const span = lg + 4 * @as(u64, r0) * V;
++        var gmax_dev: u64 = 0;
++        if (any_minp) {
++            const pmax = try x.gpuScratch(0, @import("dsv41_kernels").sampling.Functions.splitScratch(n, V));
++            const lmax = try x.gpuScratch(1, 4 * n);
++            const gmax = try x.gpuScratch(2, 4 * W * n);
++            gmax_dev = try x.gpuScratch(3, 4 * n);
++            try x.gpu.fns.maxLocal(stream, span, V, n, V, pmax, lmax);
++            try f.comm.allGather(lmax, gmax, n, .f32, stream.handle);
++            try x.gpu.fns.maxMerge(stream, gmax, W, n, gmax_dev);
++        }
++        const part = try x.gpuScratch(0, @import("dsv41_kernels").sampling.Functions.gumbelPartBytes(n, V));
++        const local_best = try x.gpuScratch(1, 16 * n);
++        const gathered_best = try x.gpuScratch(2, 16 * W * n);
++        try x.gpu.fns.gumbelLocal(stream, span, V, n, V, id0, x.params_dev.?.ptr, gmax_dev, part, local_best);
++        try f.comm.allGather(local_best, gathered_best, 2 * n, .f64, stream.handle);
++        try x.gpu.fns.gumbelMerge(stream, gathered_best, W, n, x.chosen.?.ptr);
++        const cho_off = std.mem.alignForward(usize, pbytes, 16);
++        const cho_host: []i64 = @alignCast(std.mem.bytesAsSlice(i64, x.pinned.?.bytes[cho_off..][0 .. 8 * n]));
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(cho_host.ptr), x.chosen.?.ptr, 8 * n, stream.handle), "cuMemcpyDtoHAsync");
++        try x.done.?.record(stream);
++        if (f.after_sample) |h| {
++            for (segs) |g| {
++                const a = g.row0 - r0;
++                try h.run(h.ctx, g.row0, g.n, x.chosen.?.ptr + 8 * @as(u64, a));
++            }
++        }
++        try x.done.?.synchronize();
++        for (segs) |g| {
++            const a = g.row0 - r0;
++            for (0..g.n) |i| g.out[i] = @intCast(cho_host[a + i]);
++        }
++    }
++
++    fn runNucleusSegments(x: *GpuSampler, lg: u64, segs: []const pipe.Pipe.Seg, pos0: []const ?u64) !void {
++        const f = x.f;
++        const r = f.runner;
++        const stream = r.stream;
++        const W: usize = f.comm.world();
++        const V: usize = x.p.V;
++        const vocab = x.p.vocab;
++        const r0: usize = segs[0].row0;
++        var end: usize = r0;
++        var count: usize = 0;
++        for (segs) |g| {
++            end = @max(end, @as(usize, g.row0) + g.n);
++            count = @max(count, pipe.countOf(g.s, vocab, x.p.nucleus));
++        }
++        const n = end - r0;
++        const k = @min(count, x.p.min_cols);
++        const dev = x.gpu.device();
++        const vt = dev.vtable;
++        const row_f32 = 2 * k;
++        const span = lg + 4 * @as(u64, r0) * V;
++        const packed_ = try vt.scratch(dev.ptr, 0, 4 * n * row_f32);
++        const gathered = try vt.scratch(dev.ptr, 1, 4 * W * n * row_f32);
++        const st = try vt.scratch(dev.ptr, 2, 16 * n);
++        const stats_dev = try vt.scratch(dev.ptr, 3, 16 * W * n);
++        try vt.top(dev.ptr, span, n, V, k, x.p.lo orelse @intCast(f.comm.rank() * V), packed_);
++        try f.comm.allGather(packed_, gathered, n * row_f32, .f32, stream.handle);
++        for (segs) |g| try vt.stats(dev.ptr, lg + 4 * @as(u64, g.row0) * V, g.n, V, g.s.temperature, st + 16 * (g.row0 - r0));
++        try f.comm.allGather(st, stats_dev, 2 * n, .f64, stream.handle);
++
++        const NParam = @import("dsv41_kernels").sampling.Functions.NucleusRowParam;
++        const pbytes = @sizeOf(NParam) * n;
++        const cho_off = std.mem.alignForward(usize, pbytes, 16);
++        try x.ensureDevice(cho_off + 8 * n, n);
++        const hp: []NParam = @alignCast(std.mem.bytesAsSlice(NParam, x.pinned.?.bytes[0..pbytes]));
++        for (hp) |*p| p.* = .{ .seed = 0, .pos = 0, .temp = 1.0, .top_p = 0.95, .min_p = 0.0, .count = @intCast(count) };
++        for (segs, pos0) |g, p0_opt| {
++            const p0 = p0_opt.?;
++            const off = g.row0 - r0;
++            const own: i32 = @intCast(pipe.countOf(g.s, vocab, x.p.nucleus));
++            for (0..g.n) |i| {
++                hp[off + i] = .{ .seed = g.s.seed, .pos = p0 +% i, .temp = g.s.temperature, .top_p = g.s.top_p, .min_p = g.s.min_p, .count = own };
++            }
++        }
++        try cuda.DeviceBuffer.uploadAsync(x.params_dev.?, 0, std.mem.sliceAsBytes(hp), stream.handle);
++        try x.gpu.fns.nucleusChoose(stream, gathered, stats_dev, W, n, k, x.params_dev.?.ptr, x.chosen.?.ptr, x.status_dev.?.ptr);
++        const st_host: []i64 = @alignCast(std.mem.bytesAsSlice(i64, x.pinned.?.bytes[cho_off..][0 .. 8 * n]));
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(st_host.ptr), x.status_dev.?.ptr, 8 * n, stream.handle), "cuMemcpyDtoHAsync");
++        try x.done.?.record(stream);
++        if (f.after_sample) |h| {
++            for (segs) |g| {
++                const a = g.row0 - r0;
++                try h.run(h.ctx, g.row0, g.n, x.chosen.?.ptr + 8 * @as(u64, a));
++            }
++        }
++        try x.done.?.synchronize();
++        x.p.whole_rows = 0;
++        for (segs, pos0) |g, p0_opt| {
++            const a = g.row0 - r0;
++            const p0 = p0_opt.?;
++            for (0..g.n) |i| {
++                const v = st_host[a + i];
++                if (v >= 0) {
++                    g.out[i] = @intCast(v);
++                } else {
++                    g.out[i] = try x.p.wholeRow(dev, lg + 4 * @as(u64, g.row0 + i) * V, g.s, 0, p0 +% i);
++                }
++            }
++        }
++    }
++
+     /// Rank 0, once a path: which keyed path serving takes (the server's default sampling decides it).
+     fn note(x: *GpuSampler, s: Sampling, batched: bool) void {
+         if (x.f.comm.rank() != 0) return;
+         const V: usize = x.p.V;
+         const count = pipe.countOf(s, x.p.vocab, x.p.nucleus);
+-        const kind: u3 = if (@min(count, V) > pipe.max_k or V > pipe.max_cols) 0 else if (isNucleusRow(s)) 1 else 2;
+-        const bit = @as(u8, 1) << (kind + @as(u3, if (batched) 3 else 0));
++        const gpu_gumbel = isFullGumbel(s) and x.canGpuGumbel();
++        const gpu_nuc = isNucleusRow(s) and x.gpu.fns.gpu_pick != null and x.p.batchable(s) and @as(usize, x.f.comm.world()) * @min(count, x.p.min_cols) <= 2048;
++        const kind: u3 = if (gpu_gumbel) 3 else if (@min(count, V) > pipe.max_k or V > pipe.max_cols) 0 else if (isNucleusRow(s)) 1 else 2;
++        const bit = @as(u8, 1) << (kind + @as(u3, if (batched) 4 else 0));
+         if (x.seen & bit != 0) return;
+         x.seen |= bit;
+         const what = switch (kind) {
++            3 => "GPU full-vocab Gumbel-Max (16 B/row RoCE)",
+             0 => "whole rows (top_k 0 without the nucleus path, or past the device top-k)",
+-            1 => "nucleus candidates + row statistics",
++            1 => if (gpu_nuc) "GPU nucleus candidates + row statistics" else "nucleus candidates + row statistics",
+             else => "top_k candidates",
+         };
+-        const start = x.f.after_sample != null and kind == 2;
++        const start = x.f.after_sample != null and (kind == 2 or kind == 3 or (kind == 1 and gpu_nuc));
+         std.log.scoped(.dsv41).info("sampling: first keyed call ({s}): {s}, {d} candidates a rank (top_k {d}, top_p {d}, T {d}), device choice {s}", .{ if (batched) "one call a forward" else "one call a segment", what, @min(count, V), s.top_k, s.top_p, s.temperature, if (start) "on" else "off" });
+     }
+ 
+@@ -188,6 +379,9 @@ pub const GpuSampler = struct {
+         if (x.pinned) |*b| b.free();
+         if (x.done) |*e| e.deinit();
+         if (x.chosen) |*b| b.free();
++        if (x.status_dev) |*b| b.free();
++        if (x.params_dev) |*b| b.free();
++        for (&x.gpu_bufs) |*b| if (b.*) |*buf| buf.free();
+         x.gpu.deinit();
+         x.p.deinit();
+         x.gpa.destroy(x);
+@@ -195,8 +389,8 @@ pub const GpuSampler = struct {
+ 
+     /// Rank 0: the keyed choices of "w.logits" rows [row0, row0 + n) under `s` (T > 0), row i drawn at `draws[i]`.
+     pub fn choose(x: *GpuSampler, row0: u32, n: u32, s: Sampling, draws: []const u64, out: []u32) !void {
+-        // a device start (Forward.after_sample) needs the seed and consecutive draws on every rank: op 12 carries them
+-        const pos0: ?u64 = if (x.f.after_sample != null and consecutive(draws)) draws[0] else null;
++        // send seed and consecutive draws on every rank so GPU Gumbel-Max / nucleus / device start all work in lockstep
++        const pos0: ?u64 = if (consecutive(draws)) draws[0] else null;
+         if (pos0) |p0| try x.f.sendSample(&opDevice(row0, n, s, p0)) else try x.f.sendSample(&opOf(row0, n, s));
+         try x.run(row0, n, s, draws, out, pos0);
+     }
+@@ -210,11 +404,24 @@ pub const GpuSampler = struct {
+     fn run(x: *GpuSampler, row0: u32, n: u32, s: Sampling, draws: ?[]const u64, out: []u32, pos0: ?u64) !void {
+         const f = x.f;
+         const V: u64 = x.p.V;
+-        const lg = (f.runner.addressOf("w.logits") orelse return error.Unbound) + 4 * V * row0;
++        const lg_base = f.runner.addressOf("w.logits") orelse return error.Unbound;
++        const lg = lg_base + 4 * V * row0;
+         if (f.grammar) |g| try g.apply(g.ptr, row0, n);
+         x.cur = .{ .row0 = row0, .s = s, .pos0 = pos0 };
+         defer x.cur = null;
+         x.note(s, false);
++        if (pos0) |p0| {
++            const one_seg = [_]pipe.Pipe.Seg{.{ .row0 = row0, .n = n, .s = s, .positions = draws, .out = out }};
++            const one_pos = [_]?u64{p0};
++            if (isFullGumbel(s) and x.canGpuGumbel()) {
++                return x.runGumbelSegments(lg_base, &one_seg, &one_pos);
++            }
++            const cnt = pipe.countOf(s, x.p.vocab, x.p.nucleus);
++            const k = @min(cnt, x.p.min_cols);
++            if (isNucleusRow(s) and x.gpu.fns.gpu_pick != null and x.p.batchable(s) and @as(usize, f.comm.world()) * k <= 2048) {
++                return x.runNucleusSegments(lg_base, &one_seg, &one_pos);
++            }
++        }
+         try x.p.choose(x.gpu.device(), lg, n, s, draws, out);
+         if (x.p.whole_rows > 0) std.log.scoped(.dsv41).debug("sampling: {d} of {d} rows taken whole", .{ x.p.whole_rows, n });
+     }
+@@ -266,4 +473,8 @@ pub const GpuSampler = struct {
+     fn isNucleusRow(s: Sampling) bool {
+         return s.temperature > 0 and s.top_k == 0 and s.top_p > 0 and s.top_p < 1;
+     }
++
++    fn isFullGumbel(s: Sampling) bool {
++        return s.temperature > 0 and s.top_k == 0 and !(s.top_p > 0 and s.top_p < 1);
++    }
+ };
+diff --git a/zig/src/families/deepseek_v41/sampling_kernels.zig b/zig/src/families/deepseek_v41/sampling_kernels.zig
+index 2bdbc764..e94982e6 100644
+--- a/zig/src/families/deepseek_v41/sampling_kernels.zig
++++ b/zig/src/families/deepseek_v41/sampling_kernels.zig
+@@ -19,8 +19,40 @@ pub const Functions = struct {
+     split: ?Split = null,
+     /// why `split` is null: the symbol that did not resolve, and the driver's error
+     split_missing: ?struct { symbol: [:0]const u8, err: anyerror } = null,
++    /// GPU keyed Gumbel-Max and GPU nucleus choose (optional; null in older fatbins)
++    gpu_pick: ?GpuPick = null,
+ 
+     pub const Split = struct { max: cuda.Function, sum: cuda.Function, fin: cuda.Function };
++    pub const GpuPick = struct {
++        max_fin: cuda.Function,
++        max_merge: cuda.Function,
++        gumbel_chunk: cuda.Function,
++        gumbel_fin: cuda.Function,
++        gumbel_merge: cuda.Function,
++        nucleus_choose: cuda.Function,
++    };
++
++    pub const GumbelRowParam = extern struct {
++        seed: u64,
++        pos: u64,
++        temp: f64,
++        min_p: f64,
++    };
++
++    pub const NucleusRowParam = extern struct {
++        seed: u64,
++        pos: u64,
++        temp: f64,
++        top_p: f64,
++        min_p: f64,
++        count: i32,
++        pad_: i32 = 0,
++    };
++
++    comptime {
++        std.debug.assert(@sizeOf(GumbelRowParam) == 32);
++        std.debug.assert(@sizeOf(NucleusRowParam) == 48);
++    }
+ 
+     /// Columns a CTA of the split statistics covers (64,640 a rank: 32 chunks a row).
+     pub const chunk: usize = 2048;
+@@ -40,10 +72,116 @@ pub const Functions = struct {
+             return f;
+         };
+         f.split = .{ .max = fs[0], .sum = fs[1], .fin = fs[2] };
++        var gs: [6]cuda.Function = undefined;
++        var gp_ok = true;
++        for (gpu_pick_syms, &gs) |sym, *x| {
++            x.* = m.function(sym) catch {
++                gp_ok = false;
++                break;
++            };
++        }
++        if (gp_ok) f.gpu_pick = .{
++            .max_fin = gs[0],
++            .max_merge = gs[1],
++            .gumbel_chunk = gs[2],
++            .gumbel_fin = gs[3],
++            .gumbel_merge = gs[4],
++            .nucleus_choose = gs[5],
++        };
+         return f;
+     }
+ 
+     const split_syms = [3][:0]const u8{ "dsv41_sampling_stats_max", "dsv41_sampling_stats_sum", "dsv41_sampling_stats_fin" };
++    const gpu_pick_syms = [6][:0]const u8{
++        "dsv41_sampling_max_fin",
++        "dsv41_sampling_max_merge",
++        "dsv41_sampling_gumbel_chunk",
++        "dsv41_sampling_gumbel_fin",
++        "dsv41_sampling_gumbel_merge",
++        "dsv41_sampling_nucleus_choose",
++    };
++
++    pub fn gumbelPartBytes(rows: usize, C: usize) usize {
++        const chunks = std.math.divCeil(usize, C, chunk) catch unreachable;
++        return 16 * rows * chunks;
++    }
++
++    pub fn maxLocal(f: *const Functions, s: cuda.Stream, lg: u64, ld: usize, rows: usize, C: usize, pmax: u64, out: u64) !void {
++        const sp = f.split orelse return error.NoSplit;
++        const gp = f.gpu_pick orelse return error.NoGpuPick;
++        const chunks = std.math.divCeil(usize, C, chunk) catch unreachable;
++        {
++            var args: cuda.Args = .{};
++            args.add(lg);
++            args.add(@as(i64, @intCast(ld)));
++            args.add(@as(c_int, @intCast(C)));
++            args.add(@as(c_int, @intCast(chunk)));
++            args.add(pmax);
++            try cuda.launch.launch(sp.max, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(rows), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++        }
++        var args: cuda.Args = .{};
++        args.add(pmax);
++        args.add(@as(c_int, @intCast(chunks)));
++        args.add(out);
++        try cuda.launch.launch(gp.max_fin, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn maxMerge(f: *const Functions, s: cuda.Stream, gmax: u64, W: usize, rows: usize, out: u64) !void {
++        const gp = f.gpu_pick orelse return error.NoGpuPick;
++        var args: cuda.Args = .{};
++        args.add(gmax);
++        args.add(@as(c_int, @intCast(W)));
++        args.add(@as(c_int, @intCast(rows)));
++        args.add(out);
++        try cuda.launch.launch(gp.max_merge, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn gumbelLocal(f: *const Functions, s: cuda.Stream, lg: u64, ld: usize, rows: usize, C: usize, id0: u32, params: u64, global_max: u64, part: u64, out: u64) !void {
++        const gp = f.gpu_pick orelse return error.NoGpuPick;
++        if (rows < 1 or C < 1) return error.Shape;
++        const chunks = std.math.divCeil(usize, C, chunk) catch unreachable;
++        {
++            var args: cuda.Args = .{};
++            args.add(lg);
++            args.add(@as(i64, @intCast(ld)));
++            args.add(@as(c_int, @intCast(C)));
++            args.add(@as(c_int, @intCast(chunk)));
++            args.add(@as(c_int, @intCast(id0)));
++            args.add(params);
++            args.add(global_max);
++            args.add(part);
++            try cuda.launch.launch(gp.gumbel_chunk, .{ .grid = .{ .x = @intCast(chunks), .y = @intCast(rows), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++        }
++        var args: cuda.Args = .{};
++        args.add(part);
++        args.add(@as(c_int, @intCast(chunks)));
++        args.add(out);
++        try cuda.launch.launch(gp.gumbel_fin, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn gumbelMerge(f: *const Functions, s: cuda.Stream, gathered: u64, W: usize, rows: usize, out: u64) !void {
++        const gp = f.gpu_pick orelse return error.NoGpuPick;
++        var args: cuda.Args = .{};
++        args.add(gathered);
++        args.add(@as(c_int, @intCast(W)));
++        args.add(@as(c_int, @intCast(rows)));
++        args.add(out);
++        try cuda.launch.launch(gp.gumbel_merge, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &args);
++    }
++
++    pub fn nucleusChoose(f: *const Functions, s: cuda.Stream, gathered: u64, stats_dev: u64, W: usize, n: usize, k: usize, params: u64, out_dev: u64, out_status: u64) !void {
++        const gp = f.gpu_pick orelse return error.NoGpuPick;
++        var args: cuda.Args = .{};
++        args.add(gathered);
++        args.add(stats_dev);
++        args.add(@as(c_int, @intCast(W)));
++        args.add(@as(c_int, @intCast(n)));
++        args.add(@as(c_int, @intCast(k)));
++        args.add(params);
++        args.add(out_dev);
++        args.add(out_status);
++        try cuda.launch.launch(gp.nucleus_choose, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &args);
++    }
+ 
+     /// Bytes of device scratch `statsSplit` needs for `rows` rows of C columns.
+     pub fn splitScratch(rows: usize, C: usize) usize {
+diff --git a/zig/src/families/deepseek_v41/sampling_pipe.zig b/zig/src/families/deepseek_v41/sampling_pipe.zig
+index cbe8556c..4d5756c6 100644
+--- a/zig/src/families/deepseek_v41/sampling_pipe.zig
++++ b/zig/src/families/deepseek_v41/sampling_pipe.zig
+@@ -242,7 +242,7 @@ pub const Pipe = struct {
+     }
+ 
+     /// One row at `row` (this rank's slice), gathered whole and picked at `position` (`wholeRows`' step).
+-    fn wholeRow(p: *Pipe, dev: Device, row: u64, s: Sampling, count: usize, position: u64) !u32 {
++    pub fn wholeRow(p: *Pipe, dev: Device, row: u64, s: Sampling, count: usize, position: u64) !u32 {
+         const W: usize = p.comm.world();
+         const V: usize = p.V;
+         const vt = dev.vtable;

@@ -1,0 +1,380 @@
+From a73cb12d9737f5f1862a23ea3187b30809ed7bd5 Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Sun, 13 Dec 2026 13:17:42 +0200
+Subject: [PATCH 33/34] dense3/attn: fuse wo_a -> wo_b.xh epilogue rotation
+ (bit-exact, -43 launches/round)
+
+---
+ zig/kernels/cuda/exl3_block/dense3.cu         |  4 +-
+ zig/kernels/cuda/exl3_block/lin2.cu           |  4 +-
+ zig/kernels/cuda/exl3_block/x3seg.cu          | 25 +++++++-
+ zig/src/cuda/exl3_block_dense.zig             |  3 +-
+ zig/src/families/deepseek_v41/block.zig       | 64 +++++++++++++------
+ zig/src/families/deepseek_v41/block_attn.zig  | 44 +++++++++----
+ zig/src/families/deepseek_v41/dspark_emit.zig | 44 +++++++++----
+ .../deepseek_v41/kernels_replay_experts.zig   | 12 +++-
+ 8 files changed, 147 insertions(+), 53 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/dense3.cu b/zig/kernels/cuda/exl3_block/dense3.cu
+index 26bd66b1..ea86c955 100644
+--- a/zig/kernels/cuda/exl3_block/dense3.cu
++++ b/zig/kernels/cuda/exl3_block/dense3.cu
+@@ -182,7 +182,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+                         v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
+                     }
+                     dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    dsv41_x3seg::store4(y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, v);
++                    dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+                 }
+             } else {
+                 for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
+@@ -212,7 +212,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes_linear_kernel(const LinTa
+                     }
+                     float v[4] = {sm.x, sm.y, sm.z, sm.w};
+                     dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    dsv41_x3seg::store4(y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, v);
++                    dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                     __syncwarp();
+                     if ((reinterpret_cast<uintptr_t>(Z) & 127u) == 0u) {
+diff --git a/zig/kernels/cuda/exl3_block/lin2.cu b/zig/kernels/cuda/exl3_block/lin2.cu
+index b37343dc..de0a5b4f 100644
+--- a/zig/kernels/cuda/exl3_block/lin2.cu
++++ b/zig/kernels/cuda/exl3_block/lin2.cu
+@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes2_kernel(const dsv41_x3seg
+                         v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
+                     }
+                     dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    dsv41_x3seg::store4(y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, v);
++                    dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+                 }
+             } else {
+                 for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
+@@ -160,7 +160,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) lanes2_kernel(const dsv41_x3seg
+                     }
+                     float v[4] = {sm.x, sm.y, sm.z, sm.w};
+                     dsv41_x3seg::finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    dsv41_x3seg::store4(y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, v);
++                    dsv41_x3seg::store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                     __syncwarp();
+                     if ((reinterpret_cast<uintptr_t>(Z) & 127u) == 0u) {
+diff --git a/zig/kernels/cuda/exl3_block/x3seg.cu b/zig/kernels/cuda/exl3_block/x3seg.cu
+index 88503595..565fb448 100644
+--- a/zig/kernels/cuda/exl3_block/x3seg.cu
++++ b/zig/kernels/cuda/exl3_block/x3seg.cu
+@@ -69,6 +69,26 @@ __device__ __forceinline__ void finish(float (&v)[4], int lane, const half* svh,
+     }
+ }
+ 
++__device__ __forceinline__ void store_or_rot(float (&v)[4], int lane, void* y, int y_dtype, size_t idx,
++                                             const half* rot_suh, int col) {
++    if (rot_suh == nullptr) {
++        store4(y, y_dtype, idx, v);
++        return;
++    }
++    // Fused wo_a -> wo_b.xh epilogue rotation: bit-exact to BF16 store4 + seg_rot_in_kernel(rot_suh -> F16 xh).
++    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(rot_suh + col));
++    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
++    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
++    v[0] = __bfloat162float(__float2bfloat16_rn(v[0])) * __half2float(__low2half(s0));
++    v[1] = __bfloat162float(__float2bfloat16_rn(v[1])) * __half2float(__high2half(s0));
++    v[2] = __bfloat162float(__float2bfloat16_rn(v[2])) * __half2float(__low2half(s1));
++    v[3] = __bfloat162float(__float2bfloat16_rn(v[3])) * __half2float(__high2half(s1));
++    fwht128(v, lane);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) v[j] *= HAD_SCALE;
++    store4(y, F16, idx, v);
++}
++
+ template <int K2>
+ __host__ __device__ constexpr bool step_shuffled() {
+     return K2 == 2 || K2 == 4;
+@@ -143,6 +163,7 @@ struct LinSeg {
+     float* Z;               // [SK, M, N] fp32 when SK > 1
+     int* counters;          // [8 * N / 128], left zero
+     int K, N, SK, wk, p0, ld;
++    const half* rot_suh;    // optional fused epilogue rotation (e.g., wo_a -> wo_b.xh F16); null: normal store
+ };
+ struct LinTable {
+     LinSeg s[MAXSEG];
+@@ -321,7 +342,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) seg_linear_kernel(const LinTabl
+                         v[0] += qv.x; v[1] += qv.y; v[2] += qv.z; v[3] += qv.w;
+                     }
+                     finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    store4(y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, v);
++                    store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + rlo + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+                 }
+             } else {
+                 for (int idx = threadIdx.x; idx < rn * 32; idx += WK * 32) {
+@@ -351,7 +372,7 @@ __global__ void __launch_bounds__(WK * 32, MINB) seg_linear_kernel(const LinTabl
+                     }
+                     float v[4] = {sm.x, sm.y, sm.z, sm.w};
+                     finish(v, lane, svh, nullptr, col0 + 4 * lane);
+-                    store4(y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, v);
++                    store_or_rot(v, lane, y, y_dtype, (size_t)(m0 + r) * ld + col0 + 4 * lane, s.rot_suh, col0 + 4 * lane);
+                 }
+                 if (threadIdx.x == 0) counters[pass * NB + nb] = 0;
+             }
+diff --git a/zig/src/cuda/exl3_block_dense.zig b/zig/src/cuda/exl3_block_dense.zig
+index 0446a9f4..84b91e74 100644
+--- a/zig/src/cuda/exl3_block_dense.zig
++++ b/zig/src/cuda/exl3_block_dense.zig
+@@ -154,12 +154,13 @@ pub const LinSeg = extern struct {
+     wk: c_int,
+     p0: c_int,
+     ld: c_int,
++    rot_suh: u64 = 0,
+ };
+ pub const LinTable = extern struct { s: [max_seg]LinSeg, n: c_int };
+ 
+ comptime {
+     std.debug.assert(@sizeOf(RotSeg) == 64 and @offsetOf(RotSeg, "nw") == 40 and @sizeOf(RotTable) == 520);
+-    std.debug.assert(@sizeOf(LinSeg) == 88 and @sizeOf(LinTable) == 712);
++    std.debug.assert(@sizeOf(LinSeg) == 96 and @sizeOf(LinTable) == 776);
+ }
+ 
+ /// One segment's buffers for a linear launch: matrix words, svh, output `y` (row stride `ld` elements).
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 333d8787..778efccc 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -361,6 +361,18 @@ pub const Emitter = struct {
+     }
+ 
+     pub fn fusedNorm(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm) !void {
++        return e.fusedEx(tag, ps, norm, null, null);
++    }
++
++    pub fn fusedRotOut(e: *Emitter, tag: []const u8, ps: []const Proj, rot_suh: Arg) !void {
++        return e.fusedEx(tag, ps, null, rot_suh, null);
++    }
++
++    pub fn fusedPreRotated(e: *Emitter, tag: []const u8, ps: []const Proj, pre_xh: Arg) !void {
++        return e.fusedEx(tag, ps, null, null, pre_xh);
++    }
++
++    fn fusedEx(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm, rot_suh_opt: ?Arg, pre_xh_opt: ?Arg) !void {
+         if (e.o.format == .release_fp8) {
+             if (norm != null) return error.ReleaseRefusesR1; // RMS_FOLD is part of r1, which the release path refuses
+             return @import("release_dense.zig").fused(e, tag, ps);
+@@ -390,21 +402,24 @@ pub const Emitter = struct {
+             s.* = .{ .k = p.k, .n = p.n, .k2 = k2, .sk = pl[0], .wk = pl[1], .out = i, .col = p.col };
+         }
+         const lay = try dense.layout(segs, m);
+-        const xs = try e.a.alloc(Arg, ps.len);
+-        const suh = try e.a.alloc(Arg, ps.len);
+-        const offs = try e.a.alloc(i64, ps.len);
+-        for (ps, xs, suh, offs, 0..) |p, *x, *s, *o, i| {
+-            x.* = p.x;
+-            s.* = try e.weight("{s}.suh", .{p.w}, .f16, &.{@intCast(p.k)});
+-            o.* = @intCast(lay.xh_off[i]);
+-        }
+-        const xh = try e.buf("L.{s}.xh", .{tag}, .f16, &.{@intCast(lay.xh_total)});
+         const pdl = densePdlEnabled();
+-        if (norm) |nm| {
+-            const ws = try e.a.alloc(Arg, ps.len);
+-            @memset(ws, nm.w);
+-            try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = pdl }, .{ .list = ws }, .{ .f = nm.eps } });
+-        } else try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh, try e.ints(offs), .{ .b = pdl } });
++        const xh = if (pre_xh_opt) |px| px else blk: {
++            const xs = try e.a.alloc(Arg, ps.len);
++            const suh = try e.a.alloc(Arg, ps.len);
++            const offs = try e.a.alloc(i64, ps.len);
++            for (ps, xs, suh, offs, 0..) |p, *x, *s, *o, i| {
++                x.* = p.x;
++                s.* = try e.weight("{s}.suh", .{p.w}, .f16, &.{@intCast(p.k)});
++                o.* = @intCast(lay.xh_off[i]);
++            }
++            const xh_buf = try e.buf("L.{s}.xh", .{tag}, .f16, &.{@intCast(lay.xh_total)});
++            if (norm) |nm| {
++                const ws = try e.a.alloc(Arg, ps.len);
++                @memset(ws, nm.w);
++                try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh_buf, try e.ints(offs), .{ .b = pdl }, .{ .list = ws }, .{ .f = nm.eps } });
++            } else try e.ext("tf_dsv41_x3seg_v3.rot_in", &.{ .{ .list = xs }, .{ .list = suh }, xh_buf, try e.ints(offs), .{ .b = pdl } });
++            break :blk xh_buf;
++        };
+         const z: Arg = if (lay.z_total > 0) try e.buf("L.{s}.z", .{tag}, .f32, &.{@intCast(lay.z_total)}) else .none;
+         const counters = try e.buf("L.{s}.cnt", .{tag}, .i32, &.{@intCast(lay.c_total)});
+         for (lay.launches[0..lay.n_launches]) |l| {
+@@ -421,11 +436,22 @@ pub const Emitter = struct {
+                 const st = dense.strides(s.k, s.k2);
+                 try meta.appendSlice(e.a, &.{ @intCast(s.k), @intCast(s.n), @intCast(s.sk), @intCast(s.wk), st[0], st[1], @intCast(lay.xh_off[si]), @intCast(lay.z_off[si]), @intCast(lay.c_off[si]), @intCast(s.col), @intCast(l.p0[j]) });
+             }
+-            try e.ext("tf_dsv41_dense3_v1.linear", &.{
+-                xh,             .{ .list = T },           .{ .list = svh },                  .{ .list = ys },
+-                z,              counters,                 try e.ints(meta.items),            .{ .i = @intCast(l.programs) },
+-                .{ .i = l.k2 }, .{ .i = @intCast(l.wk) }, .{ .i = if (l.wk == 8) 1 else 3 }, .{ .b = pdl },
+-            });
++            if (rot_suh_opt) |rs| {
++                const rlist = try e.a.alloc(Arg, l.count);
++                @memset(rlist, rs);
++                try e.ext("tf_dsv41_dense3_v1.linear", &.{
++                    xh,             .{ .list = T },           .{ .list = svh },                  .{ .list = ys },
++                    z,              counters,                 try e.ints(meta.items),            .{ .i = @intCast(l.programs) },
++                    .{ .i = l.k2 }, .{ .i = @intCast(l.wk) }, .{ .i = if (l.wk == 8) 1 else 3 }, .{ .b = pdl },
++                    .{ .list = rlist },
++                });
++            } else {
++                try e.ext("tf_dsv41_dense3_v1.linear", &.{
++                    xh,             .{ .list = T },           .{ .list = svh },                  .{ .list = ys },
++                    z,              counters,                 try e.ints(meta.items),            .{ .i = @intCast(l.programs) },
++                    .{ .i = l.k2 }, .{ .i = @intCast(l.wk) }, .{ .i = if (l.wk == 8) 1 else 3 }, .{ .b = pdl },
++                });
++            }
+         }
+     }
+ 
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 81902cd8..42fe7b1a 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -344,19 +344,37 @@ pub fn attention(e: *Emitter, L: u32) !void {
+         more[last.args.len + 1] = .{ .arg = .{ .i = 1 } };
+         last.args = more;
+     } else if (e.o.r1_sig) try e.appendLast(&.{ .{ .i = 0 }, .{ .i = 0 } });
+-    // o: wo_a's groups over the heads' columns, then wo_b (this rank's partial)
++    // o: wo_a's groups over the heads' columns, fused directly into wo_b.xh (skips L.oa + wo_b seg_rot_in)
+     const g: usize = try e.rankGroups();
+     const gk: i64 = @divExact(H * hd, @as(i64, @intCast(g)));
+-    const oa = try e.buf("L.oa", .{}, .bf16, &.{ n, @as(i64, @intCast(g)) * e.cfg.o_lora });
+-    var po: [8]Proj = undefined;
+-    for (po[0..g], 0..) |*p, i| p.* = .{
+-        .w = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i }),
+-        .x = try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ H * hd, 1 }, @as(i64, @intCast(i)) * gk * 2),
+-        .y = oa,
+-        .col = i * e.cfg.o_lora,
+-        .k = @intCast(gk),
+-        .n = e.cfg.o_lora,
+-    };
+-    try e.fused("o", po[0..g]);
+-    try e.fused("wo_b", &.{.{ .w = try e.fmt("L{d}.attn.wo_b", .{L}), .x = oa, .y = try e.buf("L.part", .{}, .bf16, &.{ n, D }), .k = g * e.cfg.o_lora, .n = @intCast(D) }});
++    const wob_w = try e.fmt("L{d}.attn.wo_b", .{L});
++    const wob_k: i64 = @as(i64, @intCast(g)) * e.cfg.o_lora;
++    if (e.o.format != .release_fp8 and !e.w.plain(wob_w)) {
++        const wob_xh = try e.buf("L.wo_b.xh", .{}, .f16, &.{ n, wob_k });
++        var po: [8]Proj = undefined;
++        for (po[0..g], 0..) |*p, i| p.* = .{
++            .w = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i }),
++            .x = try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ H * hd, 1 }, @as(i64, @intCast(i)) * gk * 2),
++            .y = wob_xh,
++            .col = i * e.cfg.o_lora,
++            .k = @intCast(gk),
++            .n = e.cfg.o_lora,
++        };
++        const wob_suh = try e.weight("{s}.suh", .{wob_w}, .f16, &.{wob_k});
++        try e.fusedRotOut("o", po[0..g], wob_suh);
++        try e.fusedPreRotated("wo_b", &.{.{ .w = wob_w, .x = wob_xh, .y = try e.buf("L.part", .{}, .bf16, &.{ n, D }), .k = g * e.cfg.o_lora, .n = @intCast(D) }}, wob_xh);
++    } else {
++        const oa = try e.buf("L.oa", .{}, .bf16, &.{ n, wob_k });
++        var po: [8]Proj = undefined;
++        for (po[0..g], 0..) |*p, i| p.* = .{
++            .w = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i }),
++            .x = try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ H * hd, 1 }, @as(i64, @intCast(i)) * gk * 2),
++            .y = oa,
++            .col = i * e.cfg.o_lora,
++            .k = @intCast(gk),
++            .n = e.cfg.o_lora,
++        };
++        try e.fused("o", po[0..g]);
++        try e.fused("wo_b", &.{.{ .w = wob_w, .x = oa, .y = try e.buf("L.part", .{}, .bf16, &.{ n, D }), .k = g * e.cfg.o_lora, .n = @intCast(D) }});
++    }
+ }
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index fa4dce5a..09c92ae8 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -274,21 +274,39 @@ const Ds = struct {
+         });
+         // `r1`: split kernel + fused ATTN_ROPE on q (eliminates widen + Triton _rope)
+         if (e.o.r1) try d.appendArgs(&.{ .{ .i = E.draftAttnSplit(n) }, .{ .i = 1 } }) else if (e.o.r1_sig) try d.appendArgs(&.{ .{ .i = 0 }, .{ .i = 0 } });
+-        // o: wo_a's groups over the heads' columns, then wo_b (bf16 partial under r1, else fp32)
++        // o: wo_a's groups over the heads' columns, fused directly into wo_b.xh (skips L.oa + wo_b seg_rot_in)
+         const g: usize = try e.rankGroups();
+         const gk: i64 = @divExact(H * hd, @as(i64, @intCast(g)));
+-        const oa = try e.buf("L.oa", .{}, .bf16, &.{ n, @as(i64, @intCast(g)) * cf.o_lora });
+-        var po: [8]E.Proj = undefined;
+-        for (po[0..g], 0..) |*p, i| p.* = .{
+-            .w = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i }),
+-            .x = try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ H * hd, 1 }, @as(i64, @intCast(i)) * gk * 2),
+-            .y = oa,
+-            .col = i * cf.o_lora,
+-            .k = @intCast(gk),
+-            .n = cf.o_lora,
+-        };
+-        try e.fused("o", po[0..g]);
+-        try e.fused("wo_b", &.{.{ .w = try e.fmt("L{d}.attn.wo_b", .{L}), .x = oa, .y = try e.buf("L.part", .{}, if (e.o.r1) .bf16 else .f32, &.{ n, D }), .k = g * cf.o_lora, .n = @intCast(D) }});
++        const wob_w = try e.fmt("L{d}.attn.wo_b", .{L});
++        const wob_k: i64 = @as(i64, @intCast(g)) * cf.o_lora;
++        if (e.o.format != .release_fp8 and !e.w.plain(wob_w)) {
++            const wob_xh = try e.buf("L.wo_b.xh", .{}, .f16, &.{ n, wob_k });
++            var po: [8]E.Proj = undefined;
++            for (po[0..g], 0..) |*p, i| p.* = .{
++                .w = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i }),
++                .x = try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ H * hd, 1 }, @as(i64, @intCast(i)) * gk * 2),
++                .y = wob_xh,
++                .col = i * cf.o_lora,
++                .k = @intCast(gk),
++                .n = cf.o_lora,
++            };
++            const wob_suh = try e.weight("{s}.suh", .{wob_w}, .f16, &.{wob_k});
++            try e.fusedRotOut("o", po[0..g], wob_suh);
++            try e.fusedPreRotated("wo_b", &.{.{ .w = wob_w, .x = wob_xh, .y = try e.buf("L.part", .{}, if (e.o.r1) .bf16 else .f32, &.{ n, D }), .k = g * cf.o_lora, .n = @intCast(D) }}, wob_xh);
++        } else {
++            const oa = try e.buf("L.oa", .{}, .bf16, &.{ n, wob_k });
++            var po: [8]E.Proj = undefined;
++            for (po[0..g], 0..) |*p, i| p.* = .{
++                .w = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i }),
++                .x = try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ H * hd, 1 }, @as(i64, @intCast(i)) * gk * 2),
++                .y = oa,
++                .col = i * cf.o_lora,
++                .k = @intCast(gk),
++                .n = cf.o_lora,
++            };
++            try e.fused("o", po[0..g]);
++            try e.fused("wo_b", &.{.{ .w = wob_w, .x = oa, .y = try e.buf("L.part", .{}, if (e.o.r1) .bf16 else .f32, &.{ n, D }), .k = g * cf.o_lora, .n = @intCast(D) }});
++        }
+     }
+ 
+     /// The final norm with DSpark's weight (mhc_cuda final), its hidden left in "L.mhc.c" for the confidence head.
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_experts.zig b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+index 72c65702..cee5740d 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_experts.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_experts.zig
+@@ -81,11 +81,15 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
+         return true;
+     }
+     if (is(func, "linear")) {
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "svh", "ys", "Z", "counters", "meta", "programs", "K2", "WK", "minb", "pdl" } };
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "svh", "ys", "Z", "counters", "meta", "programs", "K2", "WK", "minb", "pdl", "rot_suh" } };
+         const T = try c.list(1);
+         const svh = try c.list(2);
+         const ys = try c.list(3);
+         const meta = try c.list(6);
++        const rot_suh_opt: []const Arg = if (try c.opt(12)) |v| switch (v) {
++            .list => |l| l,
++            else => return error.WrongArgument,
++        } else &.{};
+         const n = T.len;
+         if (n < 1 or n > dense.max_seg or svh.len != n or ys.len != n or meta.len != 11 * n) return error.WrongArgument;
+         const xh = try c.ptr(0);
+@@ -105,6 +109,11 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
+             };
+             if (T[i] != .tensor or svh[i] != .tensor or ys[i] != .tensor) return error.WrongArgument;
+             const y = ys[i].tensor;
++            const rs_ptr: u64 = if (i < rot_suh_opt.len) switch (rot_suh_opt[i]) {
++                .tensor => |rt| if (numel(rt) != 0) rt.ptr + @as(u64, @intCast(m[9])) * 2 else 0,
++                .none => 0,
++                else => return error.WrongArgument,
++            } else 0;
+             tab.s[i] = .{
+                 .xh = xh + 2 * @as(u64, @intCast(m[6])),
+                 .T = T[i].tensor.ptr,
+@@ -120,6 +129,7 @@ pub fn segExt(o: dense.Ops, func: []const u8, args: []const Arg, kwargs: []const
+                 .wk = @intCast(m[3]),
+                 .p0 = @intCast(m[10]),
+                 .ld = @intCast(y.stride[0]),
++                .rot_suh = rs_ptr,
+             };
+         }
+         const programs = try c.usz(7);

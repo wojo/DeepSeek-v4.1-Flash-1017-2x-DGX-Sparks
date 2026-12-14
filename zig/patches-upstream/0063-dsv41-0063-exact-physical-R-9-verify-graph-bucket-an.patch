@@ -1,0 +1,138 @@
+From 7af75aa59c7f7fccb1dd998c3fb532cc2c1f8ef3 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 09:28:18 +0200
+Subject: [PATCH 63/69] dsv41: 0063 exact physical R=9 verify graph bucket and
+ consolidated bucket table
+
+---
+ zig/src/families/deepseek_v41/calib_gpu.zig         | 2 +-
+ zig/src/families/deepseek_v41/draft/depth.zig       | 5 +++--
+ zig/src/families/deepseek_v41/env_validate_test.zig | 4 ++--
+ zig/src/families/deepseek_v41/graphs.zig            | 2 +-
+ zig/src/families/deepseek_v41/rowtab.zig            | 4 ++--
+ zig/src/families/deepseek_v41/serve_engine.zig      | 2 +-
+ zig/src/platform/environment_dsv41_rules.zig        | 2 +-
+ zig/src/platform/environment_test.zig               | 2 +-
+ 8 files changed, 12 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/calib_gpu.zig b/zig/src/families/deepseek_v41/calib_gpu.zig
+index e65d28ed..2a89b226 100644
+--- a/zig/src/families/deepseek_v41/calib_gpu.zig
++++ b/zig/src/families/deepseek_v41/calib_gpu.zig
+@@ -295,7 +295,7 @@ fn measureSampledMatrices(
+     var v_cells: [v_spec.len]VCell = undefined;
+     var n_v: usize = 0;
+     for (v_spec) |c| {
+-        if (!bucket_verify and (c.r == 9 or c.r == 11)) continue;
++        if (!bucket_verify and c.r == 11) continue;
+         if (c.s <= n_calib and c.r <= max_r and c.r >= c.s) {
+             v_cells[n_v] = c;
+             n_v += 1;
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 2afe73ab..31b518f4 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -593,8 +593,9 @@ pub const Depth = struct {
+         var baseline_rows: u64 = 0;
+         for (ks) |k| baseline_rows += 1 + k;
+         const bucket: u64 = blk: {
+-            // These are rowtab.BUCKETS. Never enlarge the existing graph or turn one forward into two.
+-            for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 32, 48, 64 }) |r| {
++            // Consolidated with rowtab.buckets (0063): never enlarge the existing graph or turn one forward into two.
++            for (@import("../rowtab.zig").buckets) |rb| {
++                const r: u64 = rb;
+                 if (r >= baseline_rows and r <= d.forward_rows) break :blk r;
+             }
+             return;
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index 7e40ea9e..6f066493 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -152,8 +152,8 @@ test "DeepSeek strict env: every numeric refusal is named, not defaulted or clam
+ test "DeepSeek strict env: layer ranges, row buckets and image modes refuse ignored tails" {
+     for ([_][]const u8{ "0-0", "0-24", "1-2" }) |raw| try check("TF_DSV41_LAYERS", raw, true);
+     for ([_][]const u8{ "0", "0-1-tail", "0--1", "2-1", "a-b" }) |raw| try check("TF_DSV41_LAYERS", raw, false);
+-    for ([_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "12", "16", "24", "32", "48", "64" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, true);
+-    for ([_][]const u8{ "0", "9", "11", "17", "25", "49", "65", "bad" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, false);
++    for ([_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "12", "16", "24", "32", "48", "64" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, true);
++    for ([_][]const u8{ "0", "11", "13", "17", "25", "49", "65", "bad" }) |raw| try check("TF_DSV41_ROWS_CAP", raw, false);
+     for ([_][]const u8{ "native", " native ", "0" }) |raw| try check("TF_DSV41_IMAGES", raw, true);
+     for ([_][]const u8{ "nativee", "1" }) |raw| try check("TF_DSV41_IMAGES", raw, false);
+ }
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index 228ac983..541c3e0d 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -8,7 +8,7 @@ const calls = @import("block_calls.zig");
+ pub const gc = cuda.graph_cache;
+ 
+ /// the graphed row counts (a window's rows are exact; this caps them)
+-pub const row_buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 32, 48, 64 };
++pub const row_buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64 };
+ /// context buckets 0-15 are `size` tokens each; past them each ends `grow` x further
+ pub const linear = 16;
+ 
+diff --git a/zig/src/families/deepseek_v41/rowtab.zig b/zig/src/families/deepseek_v41/rowtab.zig
+index 838a64b9..8d37b417 100644
+--- a/zig/src/families/deepseek_v41/rowtab.zig
++++ b/zig/src/families/deepseek_v41/rowtab.zig
+@@ -2,7 +2,7 @@
+ 
+ const std = @import("std");
+ 
+-pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 32, 48, 64 };
++pub const buckets = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64 };
+ /// rows a slot's window holds at most (graphs.MAX_ROWS)
+ pub const seg_max = 16;
+ pub const Col = enum(u32) { ids, pos, rslot, wslot, prev, src };
+@@ -142,7 +142,7 @@ const testing = std.testing;
+ test "rowtab: buckets and the largest bucket a cap allows" {
+     try testing.expectEqual(@as(?u32, 1), bucketRows(1, 64));
+     try testing.expectEqual(@as(?u32, 8), bucketRows(8, 64));
+-    try testing.expectEqual(@as(?u32, 10), bucketRows(9, 64));
++    try testing.expectEqual(@as(?u32, 9), bucketRows(9, 64));
+     try testing.expectEqual(@as(?u32, 10), bucketRows(10, 64));
+     try testing.expectEqual(@as(?u32, 12), bucketRows(11, 64));
+     try testing.expectEqual(@as(?u32, 16), bucketRows(13, 64));
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 3bf04e8d..b3c42172 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -199,7 +199,7 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v12-p0059\x00");
++        h.update("dsv41-calib-v12-p0063\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 6bb8aa9d..a885cace 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -133,7 +133,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_PREFILL_ADAPT_UP_GIB", .scope = .dsv41, .kind = .real, .trim = " ", .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_IMAGES", .scope = .dsv41, .kind = .word, .trim = " ", .words = &.{ "0", "native" }, .forms = "native or 0" },
+     .{ .name = "TF_DSV41_LAYERS", .scope = .dsv41, .kind = .range, .forms = "lo-hi: two whole layer numbers from 0 to 4294967295 with lo <= hi" },
+-    .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 32, 48, 64 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 24, 32, 48 or 64" },
++    .{ .name = "TF_DSV41_ROWS_CAP", .scope = .dsv41, .kind = .u32, .only = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64 }, .forms = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48 or 64" },
+     .{ .name = "TF_DSV41_ROUND_PROF", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 logs DeepSeek-V4.1 Metal decode rounds' host and GPU milliseconds by rows)" },
+     .{ .name = "TF_DSV41_SMALL", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 reads a DeepSeek-V4.1 Metal checkpoint's config at its own small shapes)" },
+     .{ .name = "TF_DSV41_ASSETS", .scope = .dsv41, .kind = .path, .forms = "a directory path without control characters holding DeepSeek-V4.1's Engram token map" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 598cb247..ef275571 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -323,7 +323,7 @@ test "environment: ranges, word lists and whole-number bounds refuse ignored tai
+     for ([_][]const u8{ "Native", "1", "nativee" }) |raw| try t.expectError(error.InvalidEnvironment, e.parse("TF_DSV41_IMAGES", raw));
+     for ([_][2][]const u8{ .{ "TF_DSV41_ENGRAM_READERS", "32" }, .{ "TF_DSV41_SLOTS", "16" }, .{ "TF_DSV41_ROWS_CAP", "12" }, .{ "TF_DSV41_CONTEXT", "9223372036854775807" } }) |c|
+         try t.expect(try e.parse(c[0], c[1]) != null);
+-    for ([_][2][]const u8{ .{ "TF_DSV41_ENGRAM_READERS", "33" }, .{ "TF_DSV41_SLOTS", "0" }, .{ "TF_DSV41_SLOTS", "17" }, .{ "TF_DSV41_ROWS_CAP", "9" }, .{ "TF_DSV41_CONTEXT", "9223372036854775808" }, .{ "TF_DSV41_PREFILL_ADAPT_MIN", "15" } }) |c|
++    for ([_][2][]const u8{ .{ "TF_DSV41_ENGRAM_READERS", "33" }, .{ "TF_DSV41_SLOTS", "0" }, .{ "TF_DSV41_SLOTS", "17" }, .{ "TF_DSV41_ROWS_CAP", "11" }, .{ "TF_DSV41_CONTEXT", "9223372036854775808" }, .{ "TF_DSV41_PREFILL_ADAPT_MIN", "15" } }) |c|
+         try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
+ }
+ 
+-- 
+2.43.0
+

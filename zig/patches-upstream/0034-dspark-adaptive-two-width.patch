@@ -1,0 +1,664 @@
+From 68cfc12323bf16c209a11f5ce3a6ad7077e116bf Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Sun, 13 Dec 2026 13:20:38 +0200
+Subject: [PATCH 34/34] dspark: adaptive two-width {narrow, wide} SlotPass on
+ CUDA with causal promotion and TP sync
+
+---
+ zig/src/families/deepseek_v41/draft/lanes.zig |   4 +-
+ zig/src/families/deepseek_v41/dspark_dev.zig  |  10 +-
+ .../families/deepseek_v41/dspark_slots.zig    | 134 +++++++++++++---
+ .../deepseek_v41/dspark_slots_device.zig      | 146 ++++++++++++------
+ .../families/deepseek_v41/serve_engine.zig    |   3 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   1 +
+ 6 files changed, 224 insertions(+), 74 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index c20e53a4..663bb9c7 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -546,7 +546,9 @@ pub const Lanes = struct {
+             x.target.warm(ws);
+         }
+         for (props, whose[0..n], depths[0..n], asks[0..n]) |p, st, d, ask| {
+-            st.n = @min(d, b);
++            var eff_n = @min(d, b);
++            while (eff_n > 1 and p.conf[eff_n - 1] == 0.0) eff_n -= 1;
++            st.n = eff_n;
+             @memcpy(st.held[0..st.n], p.drafts[0..st.n]);
+             for (st.conf[0..st.n], p.conf[0..st.n]) |*q, f| q.* = f;
+             if (p.margin) |mg| {
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 6afe1029..fb2445bc 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -451,14 +451,15 @@ pub const Chain = struct {
+     }
+ 
+     /// The round's chain after its passes on the runner's stream; false: not launched (off, or failed: host chain).
+-    pub fn launch(x: *Chain, r: *run.Runner, cfg: anytype, w: anytype, o: anytype, gathered: u64, world: usize, k: usize, group: usize, anchors: []const u32, params: []const dspark.Params) !bool {
++    pub fn launch(x: *Chain, r: *run.Runner, cfg: anytype, w: anytype, o: anytype, gathered: u64, world: usize, k: usize, width: usize, group: usize, anchors: []const u32, params: []const dspark.Params) !bool {
+         const S = anchors.len;
+         x.launched = 0;
+         if (x.off or S == 0) return false;
+         if (S > x.slots) return error.Slots;
++        const wn: usize = if (width > 0 and width <= x.n) width else x.n;
+         if (x.useCuda() and cfg.dspark_markov_rank <= 512) {
+             x.has_margin = true;
+-            x.issueNative(r, cfg, gathered, world, k, group, anchors, params) catch |e| {
++            x.issueNative(r, cfg, gathered, world, k, wn, group, anchors, params) catch |e| {
+                 x.off = true;
+                 x.has_margin = false;
+                 x.stats.failed += 1;
+@@ -466,6 +467,7 @@ pub const Chain = struct {
+                 return false;
+             };
+         } else {
++            if (wn != x.n) return false;
+             x.has_margin = false;
+             const a = stageArgs(x.host.bytes, x.slots, anchors, params);
+             x.issue(r, cfg, w, o, S, a) catch |e| {
+@@ -481,7 +483,7 @@ pub const Chain = struct {
+         return true;
+     }
+ 
+-    fn issueNative(x: *Chain, r: *run.Runner, cfg: anytype, gathered: u64, world: usize, k: usize, group: usize, anchors: []const u32, params: []const dspark.Params) !void {
++    fn issueNative(x: *Chain, r: *run.Runner, cfg: anytype, gathered: u64, world: usize, k: usize, wn: usize, group: usize, anchors: []const u32, params: []const dspark.Params) !void {
+         const S = anchors.len;
+         const s = r.stream.handle;
+         const SlotT = dk.sampling.Functions.DraftChainSlot;
+@@ -509,7 +511,7 @@ pub const Chain = struct {
+         const out_draft = out_base;
+         const out_conf = out_base + 4 * m_stride;
+         const out_margin = out_base + 8 * m_stride;
+-        try x.cuda_fns.?.draftChain(r.stream, gathered, world, k, x.n, group, S, w1, w2, x.bufs[2].ptr, cw, x.hidden, cfg.dspark_markov_rank, x.conf, x.slots_dev.?.ptr, out_draft, out_conf, out_margin, prop.alpha, prop.beta);
++        try x.cuda_fns.?.draftChain(r.stream, gathered, world, k, wn, group, S, w1, w2, x.bufs[2].ptr, cw, x.hidden, cfg.dspark_markov_rank, x.conf, x.slots_dev.?.ptr, out_draft, out_conf, out_margin, prop.alpha, prop.beta);
+         const res = x.results();
+         try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(res.draft.ptr), out_base, 12 * m_stride, s), "cuMemcpyDtoHAsync");
+     }
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 36dc40b1..ebe628ac 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -33,6 +33,14 @@ pub const SlotPass = struct {
+     arena: std.heap.ArenaAllocator,
+     /// a pass's launches by its slot count - 1
+     programs: [][]const calls.Call,
++    /// TF_DSV41_DSPARK_NARROW: optional adaptive narrow width (0: off) and its pass programs
++    narrow: u32 = 0,
++    narrow_group: u32 = 0,
++    narrow_programs: [][]const calls.Call = &.{},
++    /// per-slot causal adaptive width state (rank 0 selects width and syncs in op_arm / op_propose)
++    slot_wide: [16]bool = @splat(false),
++    slot_conf_tail: [16]f32 = @splat(0),
++    slot_last_n: [16]u32 = @splat(0),
+     h64: []i64,
+     h32: []i32,
+     /// the last pass's host results, [rows][W k] / [rows][D]; the host step's scratch
+@@ -58,6 +66,8 @@ pub const SlotPass = struct {
+     cur_at: usize = 0,
+     /// the group being issued: its slot count (its program)
+     cur_k: usize = 1,
++    /// the group being issued: its active draft width (dspark_block or narrow)
++    cur_width: u32 = 0,
+     last_logits: u64 = 0,
+     last_v: usize = 0,
+     /// the speculative pass's asks (sorted by slot) and its groups, between `begin` and `collect`
+@@ -90,10 +100,10 @@ pub const SlotPass = struct {
+ 
+     const Side = struct { stream: cuda.Stream, done: cuda.Event, mark: cuda.Event, rounds: u64 = 0, slots: u64 = 0, serial: u64 = 0 };
+ 
+-    pub const Begun = struct { n: usize, groups: [16][2]usize, ng: usize };
++    pub const Begun = struct { n: usize, width: u32, groups: [16][2]usize, ng: usize };
+ 
+-    const Arm = struct { start: u64, n: u32, sampled: bool, chosen: bool = false };
+-    const Dl = struct { k: usize, slots: [16]u32 };
++    const Arm = struct { start: u64, n: u32, sampled: bool, width: u32, chosen: bool = false };
++    const Dl = struct { k: usize, width: u32, slots: [16]u32 };
+     /// dscr / hscr layout (i64): ids [64], picks [64], segs [16][3], acc [16][3], mem [16][16][3]
+     pub const scr_ids = 0;
+     pub const scr_picks = 64;
+@@ -105,7 +115,13 @@ pub const SlotPass = struct {
+     /// The roles several-slot passes add to the forward's plan: stacked rings, each pass size's statics and rows.
+     pub fn plan(a: std.mem.Allocator, f: *const fwd.Forward, p: *buffers.Plan, nslots: u32, group: u32) !void {
+         const n: i64 = f.cfg.dspark_block;
+-        for (1..group + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, n, @intCast(k), nslots));
++        const narrow = try narrowFromEnv(f.cfg.dspark_block);
++        const eff_group = effectiveWideGroup(group, f.cfg.dspark_block, narrow);
++        for (1..eff_group + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, n, @intCast(k), nslots));
++        if (narrow > 0) {
++            const ng = narrowGroup(nslots, narrow);
++            for (1..ng + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(narrow), @intCast(k), nslots));
++        }
+         // the overlapped ingests' own scratch, at a row window's most rows a slot
+         const ovl = try overlapFromEnv();
+         if (ovl) try p.add(try emit.sideRoles(a, try emit.emitIngestAt(a, f.cfg, f.widths, f.opts, rowtab.seg_max, 0, .{ .ring_slots = nslots })));
+@@ -128,17 +144,23 @@ pub const SlotPass = struct {
+             if (assembled) x.deinit() else gpa.destroy(x);
+         };
+         const n: usize = f.cfg.dspark_block;
+-        const R = n * group;
++        const narrow = try narrowFromEnv(f.cfg.dspark_block);
++        const eff_group = effectiveWideGroup(group, f.cfg.dspark_block, narrow);
++        const ng = narrowGroup(nslots, narrow);
++        const R = @max(n * eff_group, @as(usize, narrow) * @as(usize, ng));
+         // the device round unpacks every group at its slots' offset, so the buffers cover every live slot's rows
+-        const Rr = n * @max(group, nslots);
++        const Rr = n * @max(eff_group, nslots);
+         const c: usize = f.comm.world() * one.k;
+-        const lay = emit.Layout.of(group, @intCast(n), f.cfg.window);
++        const lay_w = emit.Layout.of(eff_group, @intCast(n), f.cfg.window);
++        const lay_n = if (narrow > 0) emit.Layout.of(ng, narrow, f.cfg.window) else lay_w;
++        const max_len64: usize = @intCast(@max(lay_w.len64, lay_n.len64));
++        const max_len32: usize = @intCast(@max(lay_w.len32, lay_n.len32));
+         const V: usize = (try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world())).len;
+         const valid = try gpa.alloc(u64, nslots);
+         errdefer if (!assembled) gpa.free(valid);
+-        const h64 = try gpa.alloc(i64, @intCast(lay.len64));
++        const h64 = try gpa.alloc(i64, max_len64);
+         errdefer if (!assembled) gpa.free(h64);
+-        const h32 = try gpa.alloc(i32, @intCast(lay.len32));
++        const h32 = try gpa.alloc(i32, max_len32);
+         errdefer if (!assembled) gpa.free(h32);
+         const cand = try gpa.alloc(i32, Rr * c);
+         errdefer if (!assembled) gpa.free(cand);
+@@ -161,7 +183,10 @@ pub const SlotPass = struct {
+             .f = f,
+             .one = one,
+             .nslots = nslots,
+-            .group = group,
++            .group = eff_group,
++            .narrow = narrow,
++            .narrow_group = ng,
++            .cur_width = f.cfg.dspark_block,
+             .valid = valid,
+             .arena = std.heap.ArenaAllocator.init(gpa),
+             .programs = undefined,
+@@ -190,8 +215,13 @@ pub const SlotPass = struct {
+         errdefer @import("construction.zig").failed(f, x);
+         @memset(x.valid, 0);
+         const a = x.arena.allocator();
+-        x.programs = try a.alloc([]const calls.Call, group);
++        x.programs = try a.alloc([]const calls.Call, eff_group);
+         for (x.programs, 1..) |*pg, k| pg.* = try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(n), @intCast(k), nslots);
++        if (narrow > 0) {
++            x.narrow_programs = try a.alloc([]const calls.Call, ng);
++            for (x.narrow_programs, 1..) |*pg, k| pg.* = try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(narrow), @intCast(k), nslots);
++            std.log.scoped(.dsv41).info("slot drafts: adaptive two-width enabled (narrow={d} group={d}, wide={d} group={d})", .{ narrow, ng, n, eff_group });
++        }
+         const mode = try dsd.modeFromEnv();
+         if (mode != .host) {
+             const r = f.runner;
+@@ -199,7 +229,7 @@ pub const SlotPass = struct {
+                 if (!quiet) std.log.scoped(.dsv41).warn("draft graphs: TF_DSV41_DRAFT_GRAPHS set, but the glue fatbin has no ds_cands kernel: the host step", .{});
+             } else {
+                 _ = try x.device(&x.send, 2 * R * f.cfg.hidden); // the embedding's and exchanges' send, at its largest
+-                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, one.k, f.cfg.hidden, n * nslots, one.conf != null, dsd.Dev.regionBytes(@intCast(lay.len64), @intCast(lay.len32)), nslots, (try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world())).lo);
++                x.dev = try dsd.Dev.init(gpa, r.d, f.comm, r.stream, mode, one.k, f.cfg.hidden, n * nslots, one.conf != null, dsd.Dev.regionBytes(max_len64, max_len32), nslots, (try @import("partition.zig").share(f.cfg.vocab, f.opts.rank, f.comm.world())).lo);
+                 // the speculative round from the row window's device pick: this pass takes the forward's hook over
+                 const ko = r.kernels.others(r.stream).f;
+                 if (ko.ds_accept_rows != null and ko.ds_stage_rows != null and nslots <= 16) {
+@@ -358,6 +388,48 @@ pub const SlotPass = struct {
+         x.dropDevice();
+         x.sendOp(&.{ rows.op_reset, slot }) catch |e| std.log.err("slot drafts: the draft reset did not reach the followers ({t})", .{e});
+         if (slot < x.nslots) x.valid[slot] = 0;
++        if (slot < 16) {
++            x.slot_wide[slot] = false;
++            x.slot_conf_tail[slot] = 0;
++            x.slot_last_n[slot] = 0;
++        }
++    }
++
++    pub fn activeGroup(x: *const SlotPass, width: u32) u32 {
++        return if (x.narrow > 0 and width == x.narrow) x.narrow_group else x.group;
++    }
++
++    pub fn noteVerify(x: *SlotPass, slot: u32, verify_rows: u32) void {
++        if (x.narrow == 0 or slot >= 16) return;
++        const block = x.f.cfg.dspark_block;
++        const vdrafts = verify_rows -| 1;
++        if (vdrafts > x.narrow) {
++            x.slot_wide[slot] = !(x.slot_last_n[slot] >= block and x.slot_conf_tail[slot] < 0.15);
++        } else {
++            x.slot_wide[slot] = (vdrafts == x.narrow and x.slot_conf_tail[slot] >= 0.45);
++        }
++    }
++
++    pub fn recordConf(x: *SlotPass, slot: u32, n: u32, conf: []const f32) void {
++        if (x.narrow == 0 or slot >= 16) return;
++        x.slot_last_n[slot] = n;
++        var p: f32 = 1.0;
++        for (0..@min(n, x.narrow)) |i| p *= conf[i];
++        x.slot_conf_tail[slot] = p;
++    }
++
++    pub fn widthOfSlot(x: *const SlotPass, slot: u32) u32 {
++        if (x.narrow == 0) return x.f.cfg.dspark_block;
++        return if (slot < 16 and x.slot_wide[slot]) x.f.cfg.dspark_block else x.narrow;
++    }
++
++    pub fn chooseWidthSlots(x: *const SlotPass, slots: []const u32) u32 {
++        const block = x.f.cfg.dspark_block;
++        if (x.narrow == 0) return block;
++        if (slots.len > x.group) return x.narrow;
++        var w = block;
++        for (slots) |sl| w = @min(w, x.widthOfSlot(sl));
++        return w;
+     }
+ 
+     pub const ingest = slots_ingest.ingest;
+@@ -465,11 +537,12 @@ pub const SlotPass = struct {
+                 try x.doIngest(@intCast(msg[1]), @intCast(msg[2]), .{ .src = msg[3], .skip = msg[4] }, @intCast(msg[5]));
+             },
+             gpu.GpuPass.op_arm => {
+-                // [op, slot, start, rows, sampled]: this pass's arm; [op, start, rows, sampled]: the one-slot pass's
+-                if (msg.len == 5) {
++                // [op, slot, start, rows, sampled(, width)]: this pass's arm; [op, start, rows, sampled]: the one-slot pass's
++                if (msg.len == 5 or msg.len == 6) {
+                     const sl: usize = @intCast(msg[1]);
+                     if (sl >= x.nslots) return error.BadPlan;
+-                    x.armed[sl] = .{ .start = @intCast(msg[2]), .n = @intCast(msg[3]), .sampled = msg[4] != 0 };
++                    const w: u32 = if (msg.len == 6) @intCast(msg[5]) else x.f.cfg.dspark_block;
++                    x.armed[sl] = .{ .start = @intCast(msg[2]), .n = @intCast(msg[3]), .sampled = msg[4] != 0, .width = w };
+                     return;
+                 }
+                 const e = x.prev_ext orelse return error.BadPlan;
+@@ -479,15 +552,18 @@ pub const SlotPass = struct {
+                 var ms: [16]rows.Member = undefined;
+                 if (x.devOn()) {
+                     // the leader's group, run alike at its row of the round: same graph keys and order on every rank
+-                    if (msg.len < 3) return error.BadPlan;
+-                    const at: usize = @intCast(msg[msg.len - 1]);
+-                    const got = try rows.proposeOf(msg[0 .. msg.len - 1], x.valid, ms[0..x.group]);
++                    const has_w = x.narrow > 0;
++                    const tail: usize = if (has_w) 2 else 1;
++                    if (msg.len < 2 + tail) return error.BadPlan;
++                    const at: usize = @intCast(msg[msg.len - tail]);
++                    const width: u32 = if (has_w) @intCast(msg[msg.len - 1]) else x.f.cfg.dspark_block;
++                    const got = try rows.proposeOf(msg[0 .. msg.len - tail], x.valid, ms[0..x.activeGroup(width)]);
+                     const d = x.dev.?;
+-                    try x.devGroup(got, at);
++                    try x.devGroup(got, at, width);
+                     if (d.stats.passes < dsd.check_passes) {
+                         try d.mark();
+                         try d.wait();
+-                        try d.check(x.last_logits, x.last_v, got.len * x.f.cfg.dspark_block, at);
++                        try d.check(x.last_logits, x.last_v, got.len * width, at);
+                     }
+                     try d.settle();
+                     return;
+@@ -507,6 +583,24 @@ pub const SlotPass = struct {
+     pub const hostStep = slots_device.hostStep;
+ };
+ 
++/// TF_DSV41_DSPARK_NARROW: adaptive narrow width 1..block-1 (0: off / single-width).
++pub fn narrowFromEnv(block: u32) !u32 {
++    const v = @import("sys").environment.read(u32, "TF_DSV41_DSPARK_NARROW", 0) catch 0;
++    return if (v >= 1 and v < block) v else 0;
++}
++
++/// Group size for narrow width: keeps narrow * group <= 16 (narrow CUDA kernel path) and <= nslots.
++pub fn narrowGroup(nslots: u32, narrow: u32) u32 {
++    if (narrow == 0) return 0;
++    return @max(1, @min(nslots, 16 / narrow));
++}
++
++/// When adaptive narrow width is on, cap wide group to <= 16 rows so wide never spills past narrow CUDA kernels.
++pub fn effectiveWideGroup(group: u32, block: u32, narrow: u32) u32 {
++    if (narrow == 0) return group;
++    return @max(1, @min(group, 16 / block));
++}
++
+ /// Registry blank defaults include whitespace-only text; DSpark's old exact-string readers rejected it.
+ fn invalidLegacyBlank(raw: ?[]const u8) bool {
+     return raw != null and raw.?.len != 0 and std.mem.trim(u8, raw.?, " \t\r\n").len == 0;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index b7197a24..82ceadea 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -31,17 +31,26 @@ pub fn devReady(x: *const SlotPass) bool {
+     return d.on() and d.stats.passes >= dsd.check_passes;
+ }
+ 
+-/// Pass.arm (rank 0): the slot's coming row window; followers get op 43 [op, slot, start, rows, sampled] first.
++/// Pass.arm (rank 0): the slot's coming row window; followers get op 43 [op, slot, start, rows, sampled, width] first.
+ pub fn arm(p: *anyopaque, slot: u32, start: u64, n_rows: u32, sampled: bool) void {
+     const x = self(p);
+     if (x.dl != null) x.dropDevice();
+     if (x.bat == null or slot >= x.nslots or !x.devReady()) return;
+     if (sampled and x.f.after_sample == null) return;
+-    x.sendOp(&.{ gpu.GpuPass.op_arm, slot, @intCast(start), n_rows, @intFromBool(sampled) }) catch |e| {
+-        std.log.err("slot drafts: the arm did not reach the followers ({t})", .{e});
+-        return;
+-    };
+-    x.armed[slot] = .{ .start = start, .n = n_rows, .sampled = sampled };
++    x.noteVerify(slot, n_rows);
++    const w = x.widthOfSlot(slot);
++    if (x.narrow > 0) {
++        x.sendOp(&.{ gpu.GpuPass.op_arm, slot, @intCast(start), n_rows, @intFromBool(sampled), w }) catch |e| {
++            std.log.err("slot drafts: the arm did not reach the followers ({t})", .{e});
++            return;
++        };
++    } else {
++        x.sendOp(&.{ gpu.GpuPass.op_arm, slot, @intCast(start), n_rows, @intFromBool(sampled) }) catch |e| {
++            std.log.err("slot drafts: the arm did not reach the followers ({t})", .{e});
++            return;
++        };
++    }
++    x.armed[slot] = .{ .start = start, .n = n_rows, .sampled = sampled, .width = w };
+ }
+ 
+ pub fn dropDevice(x: *SlotPass) void {
+@@ -94,11 +103,19 @@ pub fn tryLaunch(x: *SlotPass) !void {
+     const d = x.dev.?;
+     const f = x.f;
+     const r = f.runner;
+-    const n: u32 = f.cfg.dspark_block;
++    var n: u32 = f.cfg.dspark_block;
++    if (x.narrow > 0) {
++        if (k > x.group) {
++            n = x.narrow;
++        } else {
++            for (slots[0..k]) |sl| n = @min(n, x.armed[sl].?.width);
++        }
++    }
++    const grp = x.activeGroup(n);
+     if (x.capture_first and d.active == .graphs) {
+         // TF_DSV41_DRAFT_CAPTURE: a group whose pass no regular round has issued yet: the regular path this round
+         var gs0: [16][2]usize = undefined;
+-        for (gs0[0..rows.groups(k, x.group, &gs0)]) |g| if (!x.wasSeen(passKey(g[1] - g[0], g[0] * n))) {
++        for (gs0[0..rows.groups(k, grp, &gs0)]) |g| if (!x.wasSeen(passKey(n, g[1] - g[0], g[0] * n))) {
+             x.armed = @splat(null);
+             x.declined += 1;
+             return;
+@@ -135,7 +152,7 @@ pub fn tryLaunch(x: *SlotPass) !void {
+     }
+     // the groups as devLaunchRound forms them (slots sorted, rows.groups), each staged on the device and launched
+     var gs: [16][2]usize = undefined;
+-    const ng = rows.groups(k, x.group, &gs);
++    const ng = rows.groups(k, grp, &gs);
+     const W: u32 = f.cfg.window;
+     const ring: u32 = @intCast(emit.ringRows(f.cfg));
+     const s64 = r.addressOf("w.ds.i64") orelse return error.Unbound;
+@@ -161,14 +178,15 @@ pub fn tryLaunch(x: *SlotPass) !void {
+         x.stats.slots += gk;
+         x.cur_at = at;
+         x.cur_k = gk;
++        x.cur_width = n;
+         r.glue = .{ .ctx = x, .run = glueFn };
+         const extra = [_]u64{ if (x.send) |sb| sb.ptr else 0, if (x.send) |sb| sb.len else 0 };
+-        try d.issueReplay(passKey(gk, at), dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
++        try d.issueReplay(passKey(n, gk, at), dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
+         try d.settle(); // counted here on every rank (rank 0's collect does not count it again)
+     }
+     try d.mark();
+     if (x.f.comm.rank() == 0 or x.f.link == null) {
+-        x.dl = .{ .k = k, .slots = undefined };
++        x.dl = .{ .k = k, .width = n, .slots = undefined };
+         @memcpy(x.dl.?.slots[0..k], slots[0..k]);
+     }
+ }
+@@ -187,7 +205,7 @@ pub fn begin(p: *anyopaque, asks: []const iface.Ask) anyerror!void {
+     if (x.dl != null and try x.takeDevice(x.begun_asks[0..asks.len])) return;
+     if (!x.devOn()) {
+         // the checks turned the device path off: the pass runs at `collect` (exact; only the overlap is lost)
+-        x.begun = .{ .n = asks.len, .groups = undefined, .ng = 0 };
++        x.begun = .{ .n = asks.len, .width = x.f.cfg.dspark_block, .groups = undefined, .ng = 0 };
+         x.begun_host = true;
+         return;
+     }
+@@ -213,13 +231,13 @@ pub fn takeDevice(x: *SlotPass, asks: []const iface.Ask) !bool {
+         x.dstats.device_dropped += 1;
+         return false;
+     }
+-    var bg: Begun = .{ .n = asks.len, .groups = undefined, .ng = 0 };
+-    bg.ng = rows.groups(asks.len, x.group, &bg.groups);
++    var bg: Begun = .{ .n = asks.len, .width = dl.width, .groups = undefined, .ng = 0 };
++    bg.ng = rows.groups(asks.len, x.activeGroup(dl.width), &bg.groups);
+     x.begun = bg;
+     x.begun_dev = true;
+     x.dstats.device_starts += 1;
+     // the chain after the round's passes (enqueued at the pick), the round's event re-recorded after it
+-    if (try x.launchChain(asks) or x.dev.?.active == .graphs) try x.dev.?.mark();
++    if (try x.launchChain(asks, dl.width) or x.dev.?.active == .graphs) try x.dev.?.mark();
+     return true;
+ }
+ 
+@@ -244,9 +262,13 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+     const d = x.dev.?;
+     for (x.order[0..asks.len], 0..) |*o, i| o.* = i;
+     std.sort.insertion(usize, x.order[0..asks.len], asks, bySlot);
+-    var b: Begun = .{ .n = asks.len, .groups = undefined, .ng = 0 };
+-    b.ng = rows.groups(asks.len, x.group, &b.groups);
+-    const n: usize = x.f.cfg.dspark_block;
++    var sls: [16]u32 = undefined;
++    for (x.order[0..asks.len], 0..) |i, j| sls[j] = asks[i].slot;
++    const width: u32 = if (d.stats.passes < dsd.check_passes) x.f.cfg.dspark_block else x.chooseWidthSlots(sls[0..asks.len]);
++    const grp = x.activeGroup(width);
++    var b: Begun = .{ .n = asks.len, .width = width, .groups = undefined, .ng = 0 };
++    b.ng = rows.groups(asks.len, grp, &b.groups);
++    const n: usize = width;
+     for (b.groups[0..b.ng], 0..) |g, gi| {
+         var ms: [16]rows.Member = undefined;
+         const idx = x.order[g[0]..g[1]];
+@@ -255,13 +277,18 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+             if (a.slot >= x.nslots) return error.Slots;
+             m.* = .{ .slot = a.slot, .anchor = a.anchor, .start = a.start, .valid = x.valid[a.slot] };
+         }
+-        // the device path's op carries the group's first row of the round (its region and graph key), last
+-        var buf: [3 + 3 * 16]i64 = undefined;
++        // the device path's op carries the group's first row of the round (and active width when adaptive), last
++        var buf: [4 + 3 * 16]i64 = undefined;
+         const msg = try rows.proposeMsg(ms[0..idx.len], buf[0 .. 2 + 3 * 16]);
+         buf[msg.len] = @intCast(g[0] * n);
+-        try x.sendOp(buf[0 .. msg.len + 1]);
++        if (x.narrow > 0) {
++            buf[msg.len + 1] = @intCast(width);
++            try x.sendOp(buf[0 .. msg.len + 2]);
++        } else {
++            try x.sendOp(buf[0 .. msg.len + 1]);
++        }
+         _ = gi;
+-        try x.devGroup(ms[0..idx.len], g[0] * n);
++        try x.devGroup(ms[0..idx.len], g[0] * n, width);
+         if (d.stats.passes < dsd.check_passes) {
+             try d.mark();
+             try d.wait();
+@@ -269,13 +296,13 @@ pub fn devLaunchRound(x: *SlotPass, asks: []const iface.Ask) !void {
+         }
+         try d.settle();
+     }
+-    _ = try x.launchChain(asks);
++    _ = try x.launchChain(asks, width);
+     try d.mark();
+     x.begun = b;
+ }
+ 
+ /// TF_DSV41_DRAFT_CHAIN: the round's chain on the device after its passes, slot order; false: host chain later.
+-pub fn launchChain(x: *SlotPass, asks: []const iface.Ask) !bool {
++pub fn launchChain(x: *SlotPass, asks: []const iface.Ask, width: u32) !bool {
+     const d = x.dev orelse return false;
+     const ch = d.chain orelse return false;
+     var an: [16]u32 = undefined;
+@@ -284,10 +311,10 @@ pub fn launchChain(x: *SlotPass, asks: []const iface.Ask) !bool {
+         an[j] = asks[i].anchor;
+         ps[j] = asks[i].params;
+     }
+-    const launched = try ch.launch(x.f.runner, x.f.cfg, x.f.widths, x.f.opts, d.gathered.ptr, d.world, d.k, x.group, an[0..asks.len], ps[0..asks.len]);
++    const launched = try ch.launch(x.f.runner, x.f.cfg, x.f.widths, x.f.opts, d.gathered.ptr, d.world, d.k, width, x.activeGroup(width), an[0..asks.len], ps[0..asks.len]);
+     // On-demand diagnostic DtoH download ONLY during the first 8 chain-check rounds (outside pass graphs!).
+     if (d.active == .graphs and (!launched or ch.stats.rounds <= dsd.Chain.check_rounds)) {
+-        try d.downloadHost(asks.len * x.f.cfg.dspark_block);
++        try d.downloadHost(asks.len * @as(usize, width));
+     }
+     return launched;
+ }
+@@ -301,7 +328,8 @@ pub fn devFinishRound(x: *SlotPass, asks: []const iface.Ask, out: []iface.Propos
+         defer tw.stop();
+         try d.wait();
+     }
+-    const n: usize = x.f.cfg.dspark_block;
++    const n: usize = b.width;
++    const B: usize = x.f.cfg.dspark_block;
+     const c: usize = x.f.comm.world() * x.one.k;
+     const D: usize = x.f.cfg.hidden;
+     if (d.chain) |ch| if (ch.launched == b.n) {
+@@ -322,17 +350,25 @@ pub fn devFinishRound(x: *SlotPass, asks: []const iface.Ask, out: []iface.Propos
+     for (x.order[0..b.n], 0..) |i, j| {
+         const a = asks[i];
+         const o = out[i];
++        if (o.drafts.len != B or o.conf.len != B) return error.CandidateWidth;
+         const cd = x.cand[j * n * c ..][0 .. n * c];
+         const cv = x.cval[j * n * c ..][0 .. n * c];
+-        try dspark.chain(scratch.allocator(), x.one.markov, cd, cv, c, a.anchor, a.params, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, o.drafts, o.conf);
++        try dspark.chain(scratch.allocator(), x.one.markov, cd, cv, c, a.anchor, a.params, if (x.one.conf != null) x.hid[j * n * D ..][0 .. n * D] else null, o.drafts[0..n], o.conf[0..n]);
++        x.recordConf(a.slot, @intCast(n), o.conf[0..n]);
++        if (n < B) {
++            @memset(o.drafts[n..B], o.drafts[n - 1]);
++            @memset(o.conf[n..B], 0.0);
++        }
+         if (o.margin) |mg| @memset(mg, -1.0);
+         if (o.cand) |t| {
+-            if (t.len != cd.len) return error.CandidateWidth;
+-            @memcpy(t, cd);
++            if (t.len != B * c) return error.CandidateWidth;
++            @memcpy(t[0 .. n * c], cd);
++            if (n < B) @memset(t[n * c ..], -1);
+         }
+         if (o.base) |t| {
+-            if (t.len != cv.len) return error.CandidateWidth;
+-            @memcpy(t, cv);
++            if (t.len != B * c) return error.CandidateWidth;
++            @memcpy(t[0 .. n * c], cv);
++            if (n < B) @memset(t[n * c ..], -std.math.inf(f32));
+         }
+     }
+     x.begun = null;
+@@ -342,7 +378,8 @@ pub fn devFinishRound(x: *SlotPass, asks: []const iface.Ask, out: []iface.Propos
+ pub fn chainResults(x: *SlotPass, ch: *dsd.Chain, asks: []const iface.Ask, out: []iface.Proposal, b: Begun) !void {
+     const tc = ph.start(x.f.phases, .@"draft.chain");
+     defer tc.stop();
+-    const n: usize = x.f.cfg.dspark_block;
++    const n: usize = b.width;
++    const B: usize = x.f.cfg.dspark_block;
+     const c: usize = x.f.comm.world() * x.one.k;
+     const res = ch.results();
+     var trees = false;
+@@ -375,30 +412,41 @@ pub fn chainResults(x: *SlotPass, ch: *dsd.Chain, asks: []const iface.Ask, out:
+         if (ch.stats.rounds == dsd.Chain.check_rounds) ch.verdict();
+     }
+     for (x.order[0..b.n], 0..) |i, j| {
++        const a = asks[i];
+         const o = out[i];
+-        if (o.drafts.len != n or o.conf.len != n) return error.CandidateWidth;
+-        for (o.drafts, res.draft[j * n ..][0..n]) |*t, v| t.* = @intCast(v);
+-        if (ch.conf) @memcpy(o.conf, res.conf[j * n ..][0..n]) else @memset(o.conf, 0.5);
++        if (o.drafts.len != B or o.conf.len != B) return error.CandidateWidth;
++        for (o.drafts[0..n], res.draft[j * n ..][0..n]) |*t, v| t.* = @intCast(v);
++        if (ch.conf) @memcpy(o.conf[0..n], res.conf[j * n ..][0..n]) else @memset(o.conf[0..n], 0.5);
++        x.recordConf(a.slot, @intCast(n), o.conf[0..n]);
++        if (n < B) {
++            @memset(o.drafts[n..B], o.drafts[n - 1]);
++            @memset(o.conf[n..B], 0.0);
++        }
+         if (o.margin) |mg| {
+-            if (ch.has_margin and mg.len == n) @memcpy(mg, res.margin[j * n ..][0..n]) else @memset(mg, -1.0);
++            if (ch.has_margin and mg.len == B) {
++                @memcpy(mg[0..n], res.margin[j * n ..][0..n]);
++                if (n < B) @memset(mg[n..B], -1.0);
++            } else @memset(mg, -1.0);
+         }
+         if (o.cand) |t| {
+-            if (t.len != n * c) return error.CandidateWidth;
+-            @memcpy(t, x.cand[j * n * c ..][0 .. n * c]);
++            if (t.len != B * c) return error.CandidateWidth;
++            @memcpy(t[0 .. n * c], x.cand[j * n * c ..][0 .. n * c]);
++            if (n < B) @memset(t[n * c ..], -1);
+         }
+         if (o.base) |t| {
+-            if (t.len != n * c) return error.CandidateWidth;
+-            @memcpy(t, x.cval[j * n * c ..][0 .. n * c]);
++            if (t.len != B * c) return error.CandidateWidth;
++            @memcpy(t[0 .. n * c], x.cval[j * n * c ..][0 .. n * c]);
++            if (n < B) @memset(t[n * c ..], -std.math.inf(f32));
+         }
+     }
+     ch.launched = 0;
+ }
+ 
+ /// One group on the device: statics from its pinned region (no sync), the pass; candidates land at round row `at`.
+-pub fn devGroup(x: *SlotPass, ms: []const rows.Member, at: usize) !void {
++pub fn devGroup(x: *SlotPass, ms: []const rows.Member, at: usize, width: u32) !void {
+     const d = x.dev.?;
+     const f = x.f;
+-    const n: u32 = f.cfg.dspark_block;
++    const n: u32 = width;
+     const lay = emit.Layout.of(@intCast(ms.len), n, f.cfg.window);
+     const sv = try d.statics(at / @as(usize, n), @intCast(lay.len64), @intCast(lay.len32));
+     rows.stage(lay, n, f.cfg.window, @intCast(emit.ringRows(f.cfg)), x.one.shape.noise, ms, sv[0], sv[1]);
+@@ -408,17 +456,18 @@ pub fn devGroup(x: *SlotPass, ms: []const rows.Member, at: usize) !void {
+     x.stats.passes += 1;
+     x.stats.slots += ms.len;
+     x.cur_at = at;
++    x.cur_width = n;
+     r.glue = .{ .ctx = x, .run = glueFn };
+     const extra = [_]u64{ if (x.send) |b| b.ptr else 0, if (x.send) |b| b.len else 0 };
+     x.cur_k = ms.len;
+-    const key = passKey(ms.len, at);
++    const key = passKey(n, ms.len, at);
+     if (x.capture_first and d.active == .graphs) x.markSeen(key);
+     try d.issue(key, dsd.fingerprint(r, d, &extra), .{ .ctx = x, .run = groupBody });
+ }
+ 
+-/// A pass's graph key: its slot count and its first row in the round.
+-pub fn passKey(k: usize, at: usize) u32 {
+-    return @intCast(k << 16 | at);
++/// A pass's graph key: its active width, slot count, and first row in the round.
++pub fn passKey(width: u32, k: usize, at: usize) u32 {
++    return @intCast((width << 24) | (@as(u32, @intCast(k)) << 16) | @as(u32, @intCast(at)));
+ }
+ 
+ pub fn wasSeen(x: *const SlotPass, key: u32) bool {
+@@ -434,7 +483,8 @@ pub fn markSeen(x: *SlotPass, key: u32) void {
+ pub fn groupBody(ctx: *anyopaque, stream: cuda.Stream) anyerror!void {
+     const x: *SlotPass = @ptrCast(@alignCast(ctx));
+     _ = stream;
+-    try x.f.runner.window(x.programs[x.cur_k - 1]);
++    const pg = if (x.narrow > 0 and x.cur_width == x.narrow) x.narrow_programs[x.cur_k - 1] else x.programs[x.cur_k - 1];
++    try x.f.runner.window(pg);
+ }
+ 
+ // glue ---------------------------------------------------------------------------------------------------------
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 009f23f5..9437f5eb 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -199,7 +199,7 @@ pub const Served = struct {
+ 
+     fn calibConfigId(dir: []const u8) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v7-p0028\x00");
++        h.update("dsv41-calib-v7-p0034\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+@@ -242,6 +242,7 @@ pub const Served = struct {
+             "TF_DSV41_L2PF_O_NO_IX",
+             "TF_DSV41_L2PF_F2",
+             "TF_DSV41_DSPARK_WIDTH",
++            "TF_DSV41_DSPARK_NARROW",
+         };
+         const env = @import("sys").environment;
+         for (keys) |k| {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 6e320624..e37ac88b 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -24,6 +24,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DRAFT_BETA", .scope = .dsv41, .kind = .real, .forms = "a finite proposal Markov-bias scale >= 0 (default 1.0)" },
+     .{ .name = "TF_DSV41_DRAFT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "0 (use target top_p) or draft proposal nucleus in (0, 1]" },
+     .{ .name = "TF_DSV41_DSPARK_WIDTH", .scope = .dsv41, .kind = .u32, .min = 0, .max = 15, .forms = "0 (checkpoint default) or DSpark block width 1..dspark_block" },
++    .{ .name = "TF_DSV41_DSPARK_NARROW", .scope = .dsv41, .kind = .u32, .min = 0, .max = 15, .forms = "0 (off) or adaptive narrow DSpark width 1..dspark_block-1" },
+     .{ .name = "TF_DSV41_PF_DENSE_FP8", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_DRAFT_CHAIN_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

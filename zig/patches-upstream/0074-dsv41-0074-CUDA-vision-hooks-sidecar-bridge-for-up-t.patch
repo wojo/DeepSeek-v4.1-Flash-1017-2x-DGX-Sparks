@@ -1,0 +1,966 @@
+From 9ad7df66932d1a0da79e9022da30154a110f030e Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:39:26 +0200
+Subject: [PATCH] dsv41: 0074 CUDA vision hooks + sidecar bridge for up to 50
+ images and video
+
+---
+ zig/kernels/cuda/deepseek_v41/glue.cu         |  55 ++++
+ .../families/deepseek_v41/engine_hooks.zig    |   1 +
+ .../families/deepseek_v41/forward_glue.zig    |   2 +-
+ .../deepseek_v41/kernels_glue_ops.zig         |  55 ++++
+ zig/src/families/deepseek_v41/kernels_ops.zig |  12 +
+ .../families/deepseek_v41/serve_engine.zig    |  24 ++
+ zig/src/families/deepseek_v41/target.zig      |  60 ++++-
+ zig/src/families/deepseek_v41/vision_cuda.zig | 122 +++++++++
+ .../families/deepseek_v41/vision_sidecar.zig  | 143 +++++++++++
+ zig/src/platform/environment_dsv41_rules.zig  |   3 +
+ zig/src/server/audio.zig                      |   2 +-
+ zig/src/server/images.zig                     |   6 +-
+ zig/src/server/openai.zig                     |   3 +-
+ zig/src/server/video_sidecar.zig              | 243 ++++++++++++++++++
+ 14 files changed, 717 insertions(+), 14 deletions(-)
+ create mode 100644 zig/src/families/deepseek_v41/vision_cuda.zig
+ create mode 100644 zig/src/families/deepseek_v41/vision_sidecar.zig
+ create mode 100644 zig/src/server/video_sidecar.zig
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index a58f193c..434ac36f 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -1035,4 +1035,59 @@ dsv41_iota_vis(int* __restrict__ sel, int* __restrict__ cnt,
+     if (tid == 0) cnt[r] = nvis;
+ }
+ 
++// Vision row fill on rank 0 (0074): overwrite dst_rows[i, :] with src_rows[ids[i] - vbase, :] for ids[i] >= vbase.
++// grid = (n, 1, 1), block = (256, 1, 1), D multiple of 8 (5120).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_vision_fill(const long long* __restrict__ ids, int n, long long vbase,
++                  const unsigned short* __restrict__ src_rows, int n_src, int D,
++                  unsigned short* __restrict__ dst_rows) {
++    const int i = blockIdx.x;
++    if (i >= n) return;
++    const long long id = ids[i];
++    if (id < vbase) return;
++    const long long r = id - vbase;
++    if (r < 0 || r >= (long long)n_src) return;
++    const int n4 = D >> 3;
++    const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src_rows + r * D);
++    uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst_rows + (long long)i * D);
++    for (int j = threadIdx.x; j < n4; j += blockDim.x) d4[j] = s4[j];
++}
++
++// Engram keep mask (0074): 1.0f on text positions (ids[i] < vbase), 0.0f on image positions.
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_image_keep(const long long* __restrict__ ids, int n, long long vbase, float* __restrict__ keep) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n) keep[i] = (ids[i] < vbase) ? 1.0f : 0.0f;
++}
++
++// MoE bias_vl row split (0074): map[i] >= 0 -> xi[map[i]], map[i] < 0 -> xt[-1 - map[i]].
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_image_split(const unsigned short* __restrict__ x, const int* __restrict__ map, int n, int D,
++                  unsigned short* __restrict__ xi, unsigned short* __restrict__ xt) {
++    const int i = blockIdx.x;
++    if (i >= n) return;
++    const int m = map[i];
++    const int n4 = D >> 3;
++    const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(x + (long long)i * D);
++    uint4* __restrict__ d4 = (m >= 0)
++        ? reinterpret_cast<uint4*>(xi + (long long)m * D)
++        : reinterpret_cast<uint4*>(xt + (long long)(-1 - m) * D);
++    for (int j = threadIdx.x; j < n4; j += blockDim.x) d4[j] = s4[j];
++}
++
++// MoE bias_vl row merge (0074): map[i] >= 0 -> out[i] = pi[map[i]], map[i] < 0 -> out[i] = pt[-1 - map[i]].
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_image_merge(const unsigned short* __restrict__ pi, const unsigned short* __restrict__ pt,
++                  const int* __restrict__ map, int n, int D, unsigned short* __restrict__ out) {
++    const int i = blockIdx.x;
++    if (i >= n) return;
++    const int m = map[i];
++    const int n4 = D >> 3;
++    const uint4* __restrict__ s4 = (m >= 0)
++        ? reinterpret_cast<const uint4*>(pi + (long long)m * D)
++        : reinterpret_cast<const uint4*>(pt + (long long)(-1 - m) * D);
++    uint4* __restrict__ d4 = reinterpret_cast<uint4*>(out + (long long)i * D);
++    for (int j = threadIdx.x; j < n4; j += blockDim.x) d4[j] = s4[j];
++}
++
+ }  // namespace dsv41_glue
+diff --git a/zig/src/families/deepseek_v41/engine_hooks.zig b/zig/src/families/deepseek_v41/engine_hooks.zig
+index 455e3394..2f30a470 100644
+--- a/zig/src/families/deepseek_v41/engine_hooks.zig
++++ b/zig/src/families/deepseek_v41/engine_hooks.zig
+@@ -19,6 +19,7 @@ pub fn open(f: *Forward) !void {
+         .gate = &@import("engram_gate_fwd.zig").table,
+         .round_graph = &round_graph_table,
+         .greedy = &greedy_table,
++        .vision = &@import("vision_cuda.zig").hooks_table,
+         .branches = &@import("branches.zig").hooks_table,
+     });
+     try @import("forward_prefill.zig").attach(f);
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 7e3c9351..7270934a 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -137,7 +137,7 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         const V: usize = vocab_part.len;
+         const rows = try f.sendBuffer(r, 2 * n * D);
+         try k.embedSend(f.dev_ids.?.ptr, n, embed.ptr, @intCast(vocab_part.lo), V, D, rows);
+-        if (f.vision) |vr| try hooks.set.vision.?.fill(vr, r.stream, f.ids, rows, D); // rank 0: the image positions' rows (vision.fill)
++        if (f.vision) |vr| try @import("vision_cuda.zig").fillForward(f, r, vr, rows, D); // rank 0: the image positions' rows (0074)
+         const recv = try r.tensorAddr(c.args[1].arg.t);
+         try f.comm.allGather(rows, recv, n * D, .bf16, s);
+         return k.embedSum(recv, W, n, D, try r.tensorAddr(c.args[0].arg.t));
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index dfe5b417..19fa7866 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -189,6 +189,61 @@ pub fn dsMarkovScoresFullFp8(o: Ops, lg: u64, ld: usize, V: usize, id0: u32, n_s
+     try o.go(f, .{ (V + 7) / 8, 1, 1 }, 256, 0, null, &a);
+ }
+ 
++/// Vision row fill on rank 0 (0074).
++pub fn visionFill(o: Ops, ids: u64, n: usize, vbase: i64, src_rows: u64, n_src: usize, D: usize, dst_rows: u64) !void {
++    const f = o.f.vision_fill orelse return error.NoVisionKernel;
++    if (n == 0 or n_src == 0 or (D & 7) != 0) return;
++    var a: cuda.Args = .{};
++    a.add(ids);
++    a.add(@as(c_int, @intCast(n)));
++    a.add(vbase);
++    a.add(src_rows);
++    a.add(@as(c_int, @intCast(n_src)));
++    a.add(@as(c_int, @intCast(D)));
++    a.add(dst_rows);
++    try o.go(f, .{ n, 1, 1 }, 256, 0, null, &a);
++}
++
++/// Engram image keep mask (0074).
++pub fn imageKeep(o: Ops, ids: u64, n: usize, vbase: i64, keep: u64) !void {
++    const f = o.f.image_keep orelse return error.NoVisionKernel;
++    if (n == 0) return;
++    var a: cuda.Args = .{};
++    a.add(ids);
++    a.add(@as(c_int, @intCast(n)));
++    a.add(vbase);
++    a.add(keep);
++    try o.go(f, .{ (n + 255) / 256, 1, 1 }, 256, 0, null, &a);
++}
++
++/// MoE bias_vl row split (0074).
++pub fn imageSplit(o: Ops, x: u64, map: u64, n: usize, D: usize, xi: u64, xt: u64) !void {
++    const f = o.f.image_split orelse return error.NoVisionKernel;
++    if (n == 0 or (D & 7) != 0) return;
++    var a: cuda.Args = .{};
++    a.add(x);
++    a.add(map);
++    a.add(@as(c_int, @intCast(n)));
++    a.add(@as(c_int, @intCast(D)));
++    a.add(xi);
++    a.add(xt);
++    try o.go(f, .{ n, 1, 1 }, 256, 0, null, &a);
++}
++
++/// MoE bias_vl row merge (0074).
++pub fn imageMerge(o: Ops, pi: u64, pt: u64, map: u64, n: usize, D: usize, out: u64) !void {
++    const f = o.f.image_merge orelse return error.NoVisionKernel;
++    if (n == 0 or (D & 7) != 0) return;
++    var a: cuda.Args = .{};
++    a.add(pi);
++    a.add(pt);
++    a.add(map);
++    a.add(@as(c_int, @intCast(n)));
++    a.add(@as(c_int, @intCast(D)));
++    a.add(out);
++    try o.go(f, .{ n, 1, 1 }, 256, 0, null, &a);
++}
++
+ /// Out-of-place bit-exact row compaction [S, W] -> [S, J] after final DSpark attention (0052b).
+ pub fn dsCompactFinal(o: Ops, src_part: u64, dst_part: u64, src_x: u64, dst_x: u64, src_pre: u64, dst_pre: u64, src_post: u64, dst_post: u64, src_comb: u64, dst_comb: u64, S: usize, W: usize, J: usize, D: usize) !void {
+     const f = o.f.ds_compact_final orelse return error.NoCompactFinal;
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 2c424a4f..f2550177 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -67,6 +67,10 @@ pub const Functions = struct {
+     ds_markov_scores_full: ?cuda.Function = null,
+     ds_markov_pack_fp8: ?cuda.Function = null,
+     ds_markov_scores_full_fp8: ?cuda.Function = null,
++    vision_fill: ?cuda.Function = null,
++    image_keep: ?cuda.Function = null,
++    image_split: ?cuda.Function = null,
++    image_merge: ?cuda.Function = null,
+     ds_compact_final: ?cuda.Function = null,
+     ds_cands_merge: ?cuda.Function = null,
+     ds_cands_merge_markov: ?cuda.Function = null,
+@@ -164,6 +168,10 @@ pub const Functions = struct {
+         f.ds_markov_scores_full = m_glue.function("dsv41_ds_markov_scores_full") catch null;
+         f.ds_markov_pack_fp8 = m_glue.function("dsv41_ds_markov_pack_fp8") catch null;
+         f.ds_markov_scores_full_fp8 = m_glue.function("dsv41_ds_markov_scores_full_fp8") catch null;
++        f.vision_fill = m_glue.function("dsv41_vision_fill") catch null;
++        f.image_keep = m_glue.function("dsv41_image_keep") catch null;
++        f.image_split = m_glue.function("dsv41_image_split") catch null;
++        f.image_merge = m_glue.function("dsv41_image_merge") catch null;
+         f.ds_compact_final = m_glue.function("dsv41_ds_compact_final") catch null;
+         f.ds_cands_merge = m_glue.function("dsv41_ds_cands_merge") catch null;
+         f.ds_cands_merge_markov = m_glue.function("dsv41_ds_cands_merge_markov") catch null;
+@@ -697,6 +705,10 @@ pub const Ops = struct {
+     pub const dsMarkovScoresFull = glue_ops.dsMarkovScoresFull;
+     pub const dsMarkovPackFp8 = glue_ops.dsMarkovPackFp8;
+     pub const dsMarkovScoresFullFp8 = glue_ops.dsMarkovScoresFullFp8;
++    pub const visionFill = glue_ops.visionFill;
++    pub const imageKeep = glue_ops.imageKeep;
++    pub const imageSplit = glue_ops.imageSplit;
++    pub const imageMerge = glue_ops.imageMerge;
+     pub const dsStage = glue_ops.dsStage;
+     pub const dsAcceptRows = glue_ops.dsAcceptRows;
+     pub const dsStageRows = glue_ops.dsStageRows;
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 53cdc755..4941a097 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -82,6 +82,7 @@ pub const Served = struct {
+     io: std.Io,
+     m: *model.Model,
+     x: *ln.Lanes,
++    vision_sc: ?*@import("vision_sidecar.zig").Sidecar = null,
+     nd: drive.NoDraft = .{},
+     costs: costs_mod.Costs,
+     arena: std.heap.ArenaAllocator,
+@@ -164,6 +165,28 @@ pub const Served = struct {
+         const window: u32 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
+         s.host = api.LaneHost.init(gpa, io, &s.core, hostInfo(.{ .benchmark_ranks = m.session.nccl.size, .benchmark_group = m.benchmark_group, .draft_kv = if (m.pass != null) .{ .bytes = @as(u64, @intCast(@import("dspark_emit.zig").ringRows(m.f.cfg))) * m.f.cfg.mtp_layers * (576 + 8), .dtype = .fp8_bf16 } else null, .lanes = m.slots, .context_window = window, .prefill_step = m.gt.prefill_rows, .structures = m.grammar != null, .sessions = m.sessions != null }));
+         s.host.info_.draft_sources = draftSources(m.pass != null, s.cfg.max_copy > 0);
++        s.vision_sc = null;
++        if (@import("sys").environment.rawText("TF_DSV41_VISION_ADDR")) |raw_va| {
++            const vs_mod = @import("vision_sidecar.zig");
++            if (vs_mod.Sidecar.parseAddr(raw_va)) |hp| {
++                const max_imgs = try @import("sys").environment.read(u32, "TF_DSV41_VISION_MAX_IMAGES", 50);
++                const max_rows = try @import("sys").environment.read(u32, "TF_DSV41_VISION_MAX_ROWS", 40000);
++                const sc = try gpa.create(vs_mod.Sidecar);
++                sc.* = .{ .host = hp.host, .port = hp.port, .max_images = max_imgs, .max_rows = max_rows, .dim = m.f.cfg.hidden };
++                s.vision_sc = sc;
++                s.host.info_.vision = .{
++                    .ctx = sc,
++                    .prepare = vs_mod.Sidecar.prepare,
++                    .image_token = 129264,
++                    .image_tokens = max_imgs * 1024,
++                    .max_images = max_imgs,
++                    .explain = vs_mod.Sidecar.explain,
++                };
++                std.log.info("dsv41 vision: sidecar {s} (up to {d} images/frames, {d} max visual tokens)", .{ raw_va, max_imgs, max_rows });
++            } else {
++                std.log.warn("dsv41 vision: ignoring invalid TF_DSV41_VISION_ADDR={s}", .{raw_va});
++            }
++        }
+         // the lanes run on LaneHost's thread: the model's CUDA context must be current there
+         s.host.on_thread = .{ .ctx = m, .run = bindContext };
+         // /metrics' device memory: bytes this rank holds in cuda.DeviceBuffers (weights, KV pool, staging), peak
+@@ -379,6 +402,7 @@ pub const Served = struct {
+         const gpa = s.gpa;
+         s.host.stop();
+         if (s.lookup) |pl| gpa.destroy(pl);
++        if (s.vision_sc) |sc| gpa.destroy(sc);
+         if (s.sched) |sh| {
+             s.m.gt.settleReleases();
+             sh.deinit();
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 129b57e2..00b97e84 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -69,6 +69,8 @@ pub const GpuTarget = struct {
+     /// TF_DSV41_REPLAY_RUNS: slots whose decoder replay a batched run did (`finish` / `tail` skip it), and the runs
+     replayed: [16]bool = @splat(false),
+     replay_runs: u64 = 0,
++    /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
++    slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
+ 
+     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
+     pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
+@@ -77,7 +79,32 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages };
++
++    fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
++        const t = self_(p);
++        if (slot >= t.slot_images.len) return error.Slots;
++        t.slot_images[slot] = images;
++    }
++
++    fn takeImages(t: *GpuTarget, slot: u32) []const lanes.stream.Image {
++        if (slot >= t.slot_images.len) return &.{};
++        defer t.slot_images[slot] = &.{};
++        return t.slot_images[slot];
++    }
++
++    fn buildVidIds(a: std.mem.Allocator, ids: []const u32, images: []const lanes.stream.Image) ![]u32 {
++        const out = try a.dupe(u32, ids);
++        errdefer a.free(out);
++        const vbase = @import("image_opts.zig").VBASE;
++        var row_off: u32 = 0;
++        for (images) |im| {
++            if (@as(u64, im.at) + im.tokens > out.len) return error.BadImageSpan;
++            for (0..im.tokens) |k| out[im.at + k] = vbase + row_off + @as(u32, @intCast(k));
++            row_off += im.tokens;
++        }
++        return out;
++    }
+ 
+     fn admit(p: *anyopaque, slot: u32, max_new: u64) void {
+         const t = self_(p);
+@@ -151,33 +178,50 @@ pub const GpuTarget = struct {
+         if (slot < t.max_new.len) t.max_new[slot] = null;
+         // a failed prompt leaves the slot empty on every rank, its pages and reservation back
+         errdefer if (t.sessions != null) t.abandon(slot);
+-        const at: usize = if (t.sessions) |ss| blk: {
+-            const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
++        const imgs = t.takeImages(slot);
++        var vid_ids_owned: ?[]u32 = null;
++        defer if (vid_ids_owned) |b| t.f.gpa.free(b);
++        var vrows: ?@import("vision_cuda.zig").Rows = null;
++        defer {
++            if (vrows) |*vr| {
++                t.f.vision = null;
++                vr.deinit();
++            }
++        }
++        const eff_ids: []const u32 = if (imgs.len > 0) blk: {
++            vid_ids_owned = try buildVidIds(t.f.gpa, ids, imgs);
++            vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
++            t.f.vision = &vrows.?;
++            break :blk vid_ids_owned.?;
++        } else ids;
++        const at: usize = if (t.sessions != null and imgs.len == 0) blk: {
++            const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, eff_ids, max_new orelse 0);
+             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+             break :blk @intCast(r.at);
+         } else 0;
+         if (slot < t.last_resumed.len) t.last_resumed[slot] = at;
+-        const rest = ids[at..];
++        const rest = eff_ids[at..];
+         if (t.own_prefill and t.prompt_tail == .verify) {
+             // the rows before the last token prefill; the last token is the pending row of the first verify window
+             const sp = pk.promptSplit(rest.len, .verify);
+             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
+             // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
+-            const save_at: ?u64 = if (t.sessions != null) ced.savePoint(ids.len, at) else null;
++            const save_at: ?u64 = if (t.sessions != null and imgs.len == 0) ced.savePoint(eff_ids.len, at) else null;
+             if (save_at) |s_at| {
+                 const cut: usize = @intCast(s_at);
+-                try t.f.prefill(ids[at..cut]);
++                try t.f.prefill(eff_ids[at..cut]);
+                 // full mode: the piece's last rows to the drafter first, so the snapshot's drafter rings hold them
+                 if (pf.state(t.f).mode == .full) try t.handTaps(slot);
+                 _ = try t.sessions.?.savePrompt();
+-                try t.f.prefill(ids[cut .. at + sp.prefill]);
++                try t.f.prefill(eff_ids[cut .. at + sp.prefill]);
+             } else try t.f.prefill(rest[0..sp.prefill]);
+             // the decoder replay over the prompt's tail (full mode: nothing)
+             try t.f.finishPrompt();
++            if (vrows != null) t.f.vision = null;
+             try t.handTaps(slot);
+             var one: [1]u32 = undefined;
+             var out = [_][]u32{&one};
+-            try window(p, &.{.{ .slot = slot, .start = ids.len - sp.window, .tokens = ids[ids.len - sp.window ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
++            try window(p, &.{.{ .slot = slot, .start = eff_ids.len - sp.window, .tokens = eff_ids[eff_ids.len - sp.window ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
+             return one[0];
+         }
+         if (t.own_prefill) {
+diff --git a/zig/src/families/deepseek_v41/vision_cuda.zig b/zig/src/families/deepseek_v41/vision_cuda.zig
+new file mode 100644
+index 00000000..5c5b45dc
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_cuda.zig
+@@ -0,0 +1,122 @@
++//! CUDA vision hooks for DeepSeek-V4.1 (0074): rank-0 image row injection, Engram keep mask, and MoE bias_vl split/merge.
++const std = @import("std");
++const cuda = @import("cuda");
++const lanes = @import("lanes");
++const calls = @import("block_calls.zig");
++const run = @import("run.zig");
++const fwd = @import("forward.zig");
++const hooks = @import("forward_hooks.zig");
++const image_opts = @import("image_opts.zig");
++
++/// Rank-0 device buffer holding concatenated BF16 [total_rows, D] image embeddings for one prompt.
++pub const Rows = struct {
++    buf: cuda.DeviceBuffer,
++    n_rows: usize,
++    dim: usize,
++
++    pub fn fromImages(d: *const cuda.Driver, stream: cuda.Stream, images: []const lanes.stream.Image, dim: usize) !Rows {
++        var total_rows: usize = 0;
++        for (images) |im| total_rows += im.tokens;
++        const row_bytes = dim * 2;
++        const total_bytes = total_rows * row_bytes;
++        var buf = try cuda.DeviceBuffer.alloc(d, @max(total_bytes, 256));
++        errdefer buf.free();
++        var off: usize = 0;
++        for (images) |im| {
++            const bytes = std.mem.sliceAsBytes(im.pixels);
++            const need = @as(usize, im.tokens) * row_bytes;
++            if (bytes.len < need) return error.BadImageRows;
++            try buf.uploadAsync(off, bytes[0..need], stream.handle);
++            off += need;
++        }
++        try stream.synchronize();
++        return .{ .buf = buf, .n_rows = total_rows, .dim = dim };
++    }
++
++    pub fn deinit(r: *Rows) void {
++        r.buf.free();
++    }
++};
++
++/// Cached split/merge row-index map on device (reused across layers/segments, ~8 KiB for 2048 rows).
++var g_map_buf: ?cuda.DeviceBuffer = null;
++var g_map_cap: usize = 0;
++var g_map_host: [8192]i32 = undefined;
++
++fn ensureMap(d: *const cuda.Driver, stream: cuda.Stream, ids: []const u32) !u64 {
++    const n = ids.len;
++    if (n > g_map_host.len) return error.ImageSegmentTooLong;
++    var img_i: i32 = 0;
++    var txt_i: i32 = 0;
++    for (ids, 0..) |id, i| {
++        if (image_opts.isVid(id)) {
++            g_map_host[i] = img_i;
++            img_i += 1;
++        } else {
++            g_map_host[i] = -1 - txt_i;
++            txt_i += 1;
++        }
++    }
++    const need_bytes = @max(n * 4, 256);
++    if (g_map_buf == null or g_map_cap < need_bytes) {
++        if (g_map_buf) |*b| b.free();
++        g_map_buf = null;
++        g_map_buf = try cuda.DeviceBuffer.alloc(d, need_bytes);
++        g_map_cap = need_bytes;
++    }
++    try g_map_buf.?.uploadAsync(0, std.mem.sliceAsBytes(g_map_host[0..n]), stream.handle);
++    return g_map_buf.?.ptr;
++}
++
++fn fill(v: *anyopaque, s: cuda.Stream, ids: []const u32, rows: u64, D: usize) anyerror!void {
++    _ = v;
++    _ = s;
++    _ = ids;
++    _ = rows;
++    _ = D;
++}
++
++/// Rank-0 vision row injection called directly from forward_glue.zig (has `f.dev_ids` and `r.kernels`).
++pub fn fillForward(f: *fwd.Forward, r: *run.Runner, vr_ptr: *anyopaque, rows: u64, D: usize) anyerror!void {
++    const vr: *const Rows = @ptrCast(@alignCast(vr_ptr));
++    if (f.ids.len == 0 or vr.n_rows == 0 or !image_opts.hasImage(f.ids)) return;
++    const dev_ids = f.dev_ids orelse return error.MissingDevIds;
++    try r.kernels.others(r.stream).visionFill(dev_ids.ptr, f.ids.len, @intCast(image_opts.VBASE), vr.buf.ptr, vr.n_rows, D, rows);
++}
++
++fn checkWindow(ids: []const u32) anyerror!void {
++    if (image_opts.hasImage(ids)) return error.ImageInWindow;
++}
++
++fn keep(f: *fwd.Forward, r: *run.Runner, c: *const calls.Call) anyerror!void {
++    const dev_ids = f.dev_ids orelse return error.MissingDevIds;
++    const out_ptr = try r.tensorAddr(c.args[0].arg.t);
++    try r.kernels.others(r.stream).imageKeep(dev_ids.ptr, f.ids.len, @intCast(image_opts.VBASE), out_ptr);
++}
++
++fn split(f: *fwd.Forward, r: *run.Runner, c: *const calls.Call, merge: bool) anyerror!void {
++    const n = f.ids.len;
++    const D: usize = f.cfg.hidden;
++    const map_ptr = try ensureMap(r.d, r.stream, f.ids);
++    const ops = r.kernels.others(r.stream);
++    if (!merge) {
++        const x_ptr = try r.tensorAddr(c.args[0].arg.t);
++        const xi_ptr = try r.tensorAddr(c.args[1].arg.t);
++        const xt_t = c.args[2].arg.t;
++        const xt_ptr: u64 = if (xt_t.shape.len > 0 and xt_t.shape[0] > 0) try r.tensorAddr(xt_t) else 0;
++        try ops.imageSplit(x_ptr, map_ptr, n, D, xi_ptr, xt_ptr);
++    } else {
++        const pi_ptr = try r.tensorAddr(c.args[0].arg.t);
++        const pt_t = c.args[1].arg.t;
++        const pt_ptr: u64 = if (pt_t.shape.len > 0 and pt_t.shape[0] > 0) try r.tensorAddr(pt_t) else 0;
++        const out_ptr = try r.tensorAddr(c.args[2].arg.t);
++        try ops.imageMerge(pi_ptr, pt_ptr, map_ptr, n, D, out_ptr);
++    }
++}
++
++pub const hooks_table: hooks.Vision = .{
++    .fill = fill,
++    .checkWindow = checkWindow,
++    .keep = keep,
++    .split = split,
++};
+diff --git a/zig/src/families/deepseek_v41/vision_sidecar.zig b/zig/src/families/deepseek_v41/vision_sidecar.zig
+new file mode 100644
+index 00000000..2ceda767
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/vision_sidecar.zig
+@@ -0,0 +1,143 @@
++//! TCP client for the DeepSeek-V4.1 vision/video sidecar (`tools/vision/vision_encoder.py`) (0074).
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++const api = @import("engine_api");
++const json = @import("json");
++
++pub const Sidecar = struct {
++    host: [4]u8 = .{ 127, 0, 0, 1 },
++    port: u16 = 18950,
++    max_images: u32 = 50,
++    max_rows: u32 = 40000,
++    dim: u32 = 5120,
++
++    pub fn parseAddr(raw: []const u8) ?struct { host: [4]u8, port: u16 } {
++        const s = std.mem.trim(u8, raw, " \t\r\n");
++        if (s.len == 0) return null;
++        const colon = std.mem.lastIndexOfScalar(u8, s, ':') orelse return null;
++        const host_s = s[0..colon];
++        const port = std.fmt.parseInt(u16, s[colon + 1 ..], 10) catch return null;
++        if (port == 0) return null;
++        if (std.mem.eql(u8, host_s, "localhost") or std.mem.eql(u8, host_s, "127.0.0.1")) {
++            return .{ .host = .{ 127, 0, 0, 1 }, .port = port };
++        }
++        var octs: [4]u8 = undefined;
++        var it = std.mem.splitScalar(u8, host_s, '.');
++        for (&octs) |*o| {
++            const tok = it.next() orelse return null;
++            o.* = std.fmt.parseInt(u8, tok, 10) catch return null;
++        }
++        if (it.next() != null) return null;
++        return .{ .host = octs, .port = port };
++    }
++
++    fn connect(self: *const Sidecar) !std.c.fd_t {
++        const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
++        if (fd < 0) return error.VisionConnect;
++        errdefer _ = std.c.close(fd);
++        var addr: std.c.sockaddr.in = .{
++            .family = std.posix.AF.INET,
++            .port = std.mem.nativeToBig(u16, self.port),
++            .addr = @bitCast(self.host),
++        };
++        if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.VisionConnect;
++        return fd;
++    }
++
++    fn writeAll(fd: std.c.fd_t, data: []const u8) !void {
++        var off: usize = 0;
++        while (off < data.len) {
++            const n = std.c.send(fd, data.ptr + off, data.len - off, 0);
++            if (n <= 0) return error.VisionIo;
++            off += @intCast(n);
++        }
++    }
++
++    fn readExact(fd: std.c.fd_t, buf: []u8) !void {
++        var off: usize = 0;
++        while (off < buf.len) {
++            const n = std.c.recv(fd, buf.ptr + off, buf.len - off, 0);
++            if (n <= 0) return error.VisionIo;
++            off += @intCast(n);
++        }
++    }
++
++    pub fn rpc(self: *const Sidecar, a: Allocator, req_json: []const u8) !struct { hdr: json.Value, blob: []u8 } {
++        const fd = try self.connect();
++        defer _ = std.c.close(fd);
++        var len_buf: [4]u8 = undefined;
++        std.mem.writeInt(u32, &len_buf, @intCast(req_json.len), .little);
++        try writeAll(fd, &len_buf);
++        try writeAll(fd, req_json);
++
++        var hdr_len_buf: [4]u8 = undefined;
++        try readExact(fd, &hdr_len_buf);
++        const hdr_len = std.mem.readInt(u32, &hdr_len_buf, .little);
++        if (hdr_len == 0 or hdr_len > (64 << 20)) return error.VisionProtocol;
++        const hdr_bytes = try a.alloc(u8, hdr_len);
++        try readExact(fd, hdr_bytes);
++
++        var blob_len_buf: [8]u8 = undefined;
++        try readExact(fd, &blob_len_buf);
++        const blob_len = std.mem.readInt(u64, &blob_len_buf, .little);
++        if (blob_len > (512 << 20)) return error.VisionProtocol;
++        const blob = try a.alloc(u8, @intCast(blob_len));
++        if (blob_len > 0) try readExact(fd, blob);
++
++        const parsed = switch (try json.parseText(a, hdr_bytes)) {
++            .ok => |v| v,
++            .err => return error.VisionProtocol,
++        };
++        if (parsed != .object) return error.VisionProtocol;
++        const ok = parsed.get("ok") orelse return error.VisionProtocol;
++        if (ok != .bool or !ok.bool) return error.VisionFailed;
++        return .{ .hdr = parsed, .blob = blob };
++    }
++
++    /// `api.Vision.prepare` callback: sends one image's raw bytes to `vision_encoder.py`,
++    /// receives BF16 [rows, 5120] rows packed into `PreparedImage.pixels` ([]f32).
++    pub fn prepare(ctx: *anyopaque, a: Allocator, bytes: []const u8, max_tokens: u32) anyerror!api.PreparedImage {
++        const self: *const Sidecar = @ptrCast(@alignCast(ctx));
++        const enc_len = std.base64.standard.Encoder.calcSize(bytes.len);
++        const b64 = try a.alloc(u8, enc_len);
++        defer a.free(b64);
++        _ = std.base64.standard.Encoder.encode(b64, bytes);
++
++        const cap = @min(max_tokens, self.max_rows);
++        const req = try std.fmt.allocPrint(a, "{{\"images\":[{{\"data\":\"{s}\"}}],\"max_rows\":{d}}}", .{ b64, cap });
++        defer a.free(req);
++
++        const res = try self.rpc(a, req);
++        const imgs = res.hdr.get("images") orelse return error.VisionProtocol;
++        if (imgs != .array or imgs.array.len != 1 or imgs.array[0] != .object) return error.VisionProtocol;
++        const info = imgs.array[0];
++        const rows_v = info.get("rows") orelse return error.VisionProtocol;
++        const rows_i = rows_v.int64() orelse return error.VisionProtocol;
++        if (rows_i <= 0 or rows_i > max_tokens) return error.VisionProtocol;
++        const rows: u32 = @intCast(rows_i);
++        const hash_v = info.get("hash") orelse return error.VisionProtocol;
++        const hash: u64 = if (hash_v == .int) (std.fmt.parseInt(u64, hash_v.int, 10) catch 0) else 0;
++
++        const expected_bytes: usize = @as(usize, rows) * self.dim * 2;
++        if (res.blob.len != expected_bytes) return error.VisionProtocol;
++        const f32_len = expected_bytes / 4;
++        const pixels = try a.alloc(f32, f32_len);
++        @memcpy(std.mem.sliceAsBytes(pixels), res.blob);
++        return .{
++            .pixels = pixels,
++            .gh = rows,
++            .gw = self.dim,
++            .tokens = rows,
++            .hash = hash,
++        };
++    }
++
++    pub fn explain(err: anyerror) ?[]const u8 {
++        return switch (err) {
++            error.VisionConnect => "vision encoder sidecar is unreachable (TF_DSV41_VISION_ADDR)",
++            error.VisionFailed => "vision encoder rejected the image or exceeded --max-rows",
++            error.VisionProtocol, error.VisionIo => "vision encoder sidecar protocol error",
++            else => null,
++        };
++    }
++};
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index efc0f0db..32b520e2 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -150,6 +150,9 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_COPY_FIRST", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 skips DSpark draft pass when a priced copy hit is ready; requires TF_DSV41_LOOKUP_PLAN=1 or TF_DSV41_COPY_DRAFTER=1; default 0)" },
+     .{ .name = "TF_DSV41_PREDICTION", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables OpenAI `prediction` field copy-drafting; requires TF_DSV41_COPY_DRAFTER=1 or TF_DSV41_LOOKUP_PLAN=1; default 0)" },
+     .{ .name = "TF_DSV41_PREDICTION_MAX", .scope = .dsv41, .kind = .u32, .max = 262144, .forms = "0..262144 max tokenized prediction tokens per request (default 65536)" },
++    .{ .name = "TF_DSV41_VISION_ADDR", .scope = .dsv41, .kind = .path, .forms = "host:port of the DeepSeek-V4.1 vision/video encoder sidecar (e.g. 127.0.0.1:18950)" },
++    .{ .name = "TF_DSV41_VISION_MAX_IMAGES", .scope = .dsv41, .kind = .u32, .min = 1, .max = 100, .forms = "1..100 max images/video-frames per request (default 50)" },
++    .{ .name = "TF_DSV41_VISION_MAX_ROWS", .scope = .dsv41, .kind = .u32, .min = 1024, .max = 110000, .forms = "1024..110000 max total visual tokens per request (default 40000)" },
+     .{ .name = "TF_DSV41_DS_DRAFT_NUC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables analytic K=64 short-prefix draft nucleus inside graphed FULL passes for top_p<1; default 1)" },
+     .{ .name = "TF_DSV41_DS_NUC_GAMMA", .scope = .dsv41, .kind = .real, .forms = "a finite number >= 0 (0066 soft nucleus survival penalty gamma for uncertified K=64 draft fallback; default 0)" },
+     .{ .name = "TF_DSV41_DS_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (1 enables bit-exact post-final-attention W=3->J=2 row compaction at S>=3; default 1)" },
+diff --git a/zig/src/server/audio.zig b/zig/src/server/audio.zig
+index 6aa4d0ec..eb72ba2b 100644
+--- a/zig/src/server/audio.zig
++++ b/zig/src/server/audio.zig
+@@ -16,7 +16,7 @@ pub const max_audio_bytes = body_limit;
+ 
+ /// The body limit of a route that reads chat messages: an hour of audio when the engine takes it.
+ pub fn bodyLimit(info: api.Info) usize {
+-    return if (info.audio != null) body_limit else http_body.limit;
++    return if (info.audio != null or info.vision != null) body_limit else http_body.limit;
+ }
+ 
+ /// The audio token: the locator the template writes must be one added token, the one a clip's rows take.
+diff --git a/zig/src/server/images.zig b/zig/src/server/images.zig
+index b51f408f..d770baec 100644
+--- a/zig/src/server/images.zig
++++ b/zig/src/server/images.zig
+@@ -13,8 +13,8 @@ const Value = json.Value;
+ const Cx = errors.Cx;
+ 
+ /// images.py's limits: an image's and a request's encoded bytes, and the visual tokens of a low-detail image.
+-pub const max_image_bytes = 10 << 20;
+-pub const max_request_bytes = 20 << 20;
++pub const max_image_bytes = 32 << 20;
++pub const max_request_bytes = 128 << 20;
+ const low_detail_tokens = 256;
+ 
+ /// A request's encoded image bytes: each image's and all of them together; the defaults are chat's.
+@@ -254,7 +254,7 @@ pub fn expandWith(vision: ?api.Vision, fetch: ?Fetch, text: model_text.Text, cx:
+         if (@import("resource_limits").enabled()) {
+             if (@import("ocr/size.zig").of(bytes)) |wh| {
+                 const pixels = @as(u64, wh[0]) * wh[1];
+-                if (pixels > (32 << 20) - pixels_total) return cx.refuse("the request's images exceed 32 MiPixels decoded");
++                if (pixels > (320 << 20) - pixels_total) return cx.refuse("the request's images exceed 320 MiPixels decoded");
+                 pixels_total += pixels;
+             }
+         }
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index ab56ecb3..ccf02db1 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -134,7 +134,8 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
+     };
+     var input: chat.Input = .{ .fields = undefined, .format = format, .execution_witness = try @import("witness_reply.zig").asked(srv, cx, body) };
+     if (is_chat) {
+-        input.messages = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
++        const raw_msgs = if (srv.info.vision) |v| (try @import("video_sidecar.zig").expand(cx, body.get("messages"), v.max_images)) orelse body.get("messages") else body.get("messages");
++        input.messages = try messages.normalizeWith(cx, raw_msgs, "system", srv.needs_user_after_tool, srv.media());
+         input.prefill = try @import("prefill.zig").asked(cx, body, input.messages);
+         input.tools = if (srv.text.native_deepseek) try @import("deepseek_request.zig").active(cx, body.get("tools"), body.get("tool_choice")) else try tool_specs.active(cx, body.get("tools"), body.get("tool_choice"));
+         input.prediction = parsePrediction(cx.a, body.get("prediction"));
+diff --git a/zig/src/server/video_sidecar.zig b/zig/src/server/video_sidecar.zig
+new file mode 100644
+index 00000000..cf230139
+--- /dev/null
++++ b/zig/src/server/video_sidecar.zig
+@@ -0,0 +1,243 @@
++//! Video input expansion via the DeepSeek-V4.1 vision sidecar (`TF_DSV41_VISION_ADDR`) (0074).
++//! Replaces `video_url` / `video` / `input_video` parts in chat messages with `[Video N (Xs):]`,
++//! `[Timestamp: Ts]` + `image_url` frame parts, and `[End of video N]` so frames flow through `images.zig`.
++const std = @import("std");
++const json = @import("json");
++const errors = @import("errors.zig");
++const Value = json.Value;
++const Cx = errors.Cx;
++
++fn isVideoPart(p: Value) bool {
++    if (p != .object) return false;
++    const t = p.get("type") orelse return false;
++    if (t != .string) return false;
++    return std.mem.eql(u8, t.string, "video_url") or std.mem.eql(u8, t.string, "video") or std.mem.eql(u8, t.string, "input_video");
++}
++
++fn isImagePart(p: Value) bool {
++    if (p != .object) return false;
++    const t = p.get("type") orelse return false;
++    if (t != .string) return false;
++    return std.mem.eql(u8, t.string, "image_url") or std.mem.eql(u8, t.string, "image") or std.mem.eql(u8, t.string, "input_image");
++}
++
++fn extractVideoRecord(cx: *Cx, p: Value) errors.Refused!Value {
++    const out = try json.newObject(cx.a);
++    const url_v: ?Value = blk: {
++        if (p.get("video_url")) |vu| {
++            if (vu == .string) break :blk vu;
++            if (vu == .object) break :blk vu.get("url");
++        }
++        if (p.get("video")) |v| {
++            if (v == .string) break :blk v;
++            if (v == .object) break :blk v.get("url");
++        }
++        if (p.get("input_video")) |iv| {
++            if (iv == .string) break :blk iv;
++            if (iv == .object) break :blk iv.get("url");
++        }
++        break :blk p.get("url");
++    };
++    if (url_v) |u| {
++        if (u == .string and u.string.len > 0) {
++            try out.put(cx.a, "url", u);
++            return .{ .object = out };
++        }
++    }
++    return cx.refuse("video part must contain a non-empty url or base64 data URL");
++}
++
++fn parseAddr(raw: []const u8) ?struct { host: [4]u8, port: u16 } {
++    const s = std.mem.trim(u8, raw, " \t\r\n");
++    if (s.len == 0) return null;
++    const colon = std.mem.lastIndexOfScalar(u8, s, ':') orelse return null;
++    const host_s = s[0..colon];
++    const port = std.fmt.parseInt(u16, s[colon + 1 ..], 10) catch return null;
++    if (port == 0) return null;
++    if (std.mem.eql(u8, host_s, "localhost") or std.mem.eql(u8, host_s, "127.0.0.1")) {
++        return .{ .host = .{ 127, 0, 0, 1 }, .port = port };
++    }
++    var octs: [4]u8 = undefined;
++    var it = std.mem.splitScalar(u8, host_s, '.');
++    for (&octs) |*o| {
++        const tok = it.next() orelse return null;
++        o.* = std.fmt.parseInt(u8, tok, 10) catch return null;
++    }
++    if (it.next() != null) return null;
++    return .{ .host = octs, .port = port };
++}
++
++fn writeAll(fd: std.c.fd_t, data: []const u8) !void {
++    var off: usize = 0;
++    while (off < data.len) {
++        const n = std.c.send(fd, data.ptr + off, data.len - off, 0);
++        if (n <= 0) return error.VisionIo;
++        off += @intCast(n);
++    }
++}
++
++fn readExact(fd: std.c.fd_t, buf: []u8) !void {
++    var off: usize = 0;
++    while (off < buf.len) {
++        const n = std.c.recv(fd, buf.ptr + off, buf.len - off, 0);
++        if (n <= 0) return error.VisionIo;
++        off += @intCast(n);
++    }
++}
++
++fn callVideos(a: std.mem.Allocator, host: [4]u8, port: u16, req_json: []const u8) !Value {
++    const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
++    if (fd < 0) return error.VisionConnect;
++    defer _ = std.c.close(fd);
++    var addr: std.c.sockaddr.in = .{
++        .family = std.posix.AF.INET,
++        .port = std.mem.nativeToBig(u16, port),
++        .addr = @bitCast(host),
++    };
++    if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) return error.VisionConnect;
++    var len_buf: [4]u8 = undefined;
++    std.mem.writeInt(u32, &len_buf, @intCast(req_json.len), .little);
++    try writeAll(fd, &len_buf);
++    try writeAll(fd, req_json);
++
++    var hdr_len_buf: [4]u8 = undefined;
++    try readExact(fd, &hdr_len_buf);
++    const hdr_len = std.mem.readInt(u32, &hdr_len_buf, .little);
++    if (hdr_len == 0 or hdr_len > (128 << 20)) return error.VisionProtocol;
++    const hdr_bytes = try a.alloc(u8, hdr_len);
++    try readExact(fd, hdr_bytes);
++
++    var blob_len_buf: [8]u8 = undefined;
++    try readExact(fd, &blob_len_buf);
++    const blob_len = std.mem.readInt(u64, &blob_len_buf, .little);
++    if (blob_len > 0) {
++        var skip: [4096]u8 = undefined;
++        var rem: u64 = blob_len;
++        while (rem > 0) {
++            const take: usize = @intCast(@min(rem, skip.len));
++            try readExact(fd, skip[0..take]);
++            rem -= take;
++        }
++    }
++
++    return switch (try json.parseText(a, hdr_bytes)) {
++        .ok => |v| v,
++        .err => error.VisionProtocol,
++    };
++}
++
++/// If `messages` contains any `video_url` / `video` / `input_video` parts and `TF_DSV41_VISION_ADDR` is set,
++/// decode them through the sidecar and return a rewritten messages array with frame `image_url` parts.
++pub fn expand(cx: *Cx, messages_opt: ?Value, max_images: u32) errors.Refused!?Value {
++    const messages = messages_opt orelse return null;
++    if (messages != .array) return null;
++    var videos: std.ArrayList(Value) = .empty;
++    var n_images: usize = 0;
++    for (messages.array) |m| {
++        if (m != .object) continue;
++        const c = m.get("content") orelse continue;
++        if (c != .array) continue;
++        for (c.array) |p| {
++            if (isVideoPart(p)) try videos.append(cx.a, try extractVideoRecord(cx, p)) else if (isImagePart(p)) n_images += 1;
++        }
++    }
++    if (videos.items.len == 0) return null;
++    const raw_addr = @import("sys").environment.rawText("TF_DSV41_VISION_ADDR") orelse return cx.refuse("video input requires TF_DSV41_VISION_ADDR");
++    const hp = parseAddr(raw_addr) orelse return cx.refuse("invalid TF_DSV41_VISION_ADDR");
++    if (n_images >= max_images or videos.items.len > max_images - n_images) {
++        return cx.refuse(try std.fmt.allocPrint(cx.a, "at most {d} images and video frames combined per request", .{max_images}));
++    }
++    const budget: u32 = max_images - @as(u32, @intCast(n_images));
++    const req_obj = try json.newObject(cx.a);
++    try req_obj.put(cx.a, "videos", .{ .array = videos.items });
++    try req_obj.put(cx.a, "max_frames", .{ .int = try std.fmt.allocPrint(cx.a, "{d}", .{budget}) });
++    const req_bytes = json.stringify(cx.a, .{ .object = req_obj }, .{ .ascii = false }) catch return error.OutOfMemory;
++
++    const reply = callVideos(cx.a, hp.host, hp.port, req_bytes) catch |e| {
++        return cx.fail(.server, "video encoder sidecar error ({s})", .{@errorName(e)});
++    };
++    if (reply != .object) return cx.fail(.server, "video encoder sidecar returned invalid JSON", .{});
++    const ok = reply.get("ok") orelse Value{ .bool = false };
++    if (ok != .bool or !ok.bool) {
++        const msg = if (reply.get("error")) |ev| (if (ev == .string) ev.string else "video decode failed") else "video decode failed";
++        return cx.refuse(msg);
++    }
++    const clips = reply.get("videos") orelse return cx.fail(.server, "video encoder missing videos array", .{});
++    if (clips != .array or clips.array.len != videos.items.len) return cx.fail(.server, "video encoder returned wrong clip count", .{});
++
++    var new_msgs: std.ArrayList(Value) = .empty;
++    var clip_idx: usize = 0;
++    for (messages.array) |m| {
++        if (m != .object) {
++            try new_msgs.append(cx.a, m);
++            continue;
++        }
++        const c = m.get("content") orelse {
++            try new_msgs.append(cx.a, m);
++            continue;
++        };
++        if (c != .array) {
++            try new_msgs.append(cx.a, m);
++            continue;
++        }
++        var has_vid = false;
++        for (c.array) |p| if (isVideoPart(p)) {
++            has_vid = true;
++            break;
++        };
++        if (!has_vid) {
++            try new_msgs.append(cx.a, m);
++            continue;
++        }
++        var new_parts: std.ArrayList(Value) = .empty;
++        for (c.array) |p| {
++            if (!isVideoPart(p)) {
++                try new_parts.append(cx.a, p);
++                continue;
++            }
++            const clip = clips.array[clip_idx];
++            clip_idx += 1;
++            const dur_v = clip.get("duration") orelse Value{ .float = 0 };
++            const dur = dur_v.float64() orelse 0;
++            const frames = (clip.get("frames") orelse Value{ .array = &.{} });
++            if (frames != .array) return cx.fail(.server, "video encoder missing frames", .{});
++
++            const open_txt = try json.newObject(cx.a);
++            try open_txt.put(cx.a, "type", .{ .string = "text" });
++            try open_txt.put(cx.a, "text", .{ .string = try std.fmt.allocPrint(cx.a, "[Video {d} ({d:.1}s):]", .{ clip_idx, dur }) });
++            try new_parts.append(cx.a, .{ .object = open_txt });
++
++            for (frames.array) |fr| {
++                const ts = if (fr.get("timestamp")) |tv| (tv.float64() orelse 0) else 0;
++                const url = (fr.get("url") orelse continue);
++                if (url != .string) continue;
++                const ts_obj = try json.newObject(cx.a);
++                try ts_obj.put(cx.a, "type", .{ .string = "text" });
++                try ts_obj.put(cx.a, "text", .{ .string = try std.fmt.allocPrint(cx.a, "[Timestamp: {d:.1}s]", .{ts}) });
++                try new_parts.append(cx.a, .{ .object = ts_obj });
++
++                const iu_inner = try json.newObject(cx.a);
++                try iu_inner.put(cx.a, "url", url);
++                const iu_obj = try json.newObject(cx.a);
++                try iu_obj.put(cx.a, "type", .{ .string = "image_url" });
++                try iu_obj.put(cx.a, "image_url", .{ .object = iu_inner });
++                try new_parts.append(cx.a, .{ .object = iu_obj });
++            }
++
++            const close_txt = try json.newObject(cx.a);
++            try close_txt.put(cx.a, "type", .{ .string = "text" });
++            try close_txt.put(cx.a, "text", .{ .string = try std.fmt.allocPrint(cx.a, "[End of video {d}]", .{clip_idx}) });
++            try new_parts.append(cx.a, .{ .object = close_txt });
++        }
++        const new_m = try json.newObject(cx.a);
++        for (m.object.keys(), m.object.values()) |k, v| {
++            if (std.mem.eql(u8, k, "content")) {
++                try new_m.put(cx.a, k, .{ .array = new_parts.items });
++            } else {
++                try new_m.put(cx.a, k, v);
++            }
++        }
++        try new_msgs.append(cx.a, .{ .object = new_m });
++    }
++    return .{ .array = new_msgs.items };
++}
+-- 
+2.43.0
+

@@ -1,0 +1,262 @@
+From 5ec0f6569470a33060ae67709ae31ea406d87190 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:35:28 +0200
+Subject: [PATCH 51/58] dsv41: 0051 zero-tombstone backward-shift Engram
+ RecordMap eliminating rehash stalls
+
+---
+ zig/src/families/deepseek_v41/engram_io.zig   | 188 ++++++++++++++++--
+ .../deepseek_v41/engram_rows_test.zig         |   6 +-
+ 2 files changed, 167 insertions(+), 27 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index a8a28a44..529ff2b0 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -46,13 +46,167 @@ pub const Batch = struct {
+ const Entry = union(enum) { ready: u32, pending: u32 };
+ const none: u32 = std.math.maxInt(u32);
+ 
++/// Zero-tombstone linear-probing hash map with backward-shift deletion (eliminates synchronous Engram rehash stalls).
++pub const RecordMap = struct {
++    pub const empty_key: u64 = std.math.maxInt(u64);
++
++    keys: []u64 = &.{},
++    vals: []Entry = &.{},
++    len: u32 = 0,
++    grows: u64 = 0,
++    max_shifts: u32 = 0,
++
++    pub const empty: RecordMap = .{};
++
++    fn hashKey(x: u64) usize {
++        var h = x;
++        h ^= h >> 30;
++        h *%= 0xbf58476d1ce4e5b9;
++        h ^= h >> 27;
++        h *%= 0x94d049bb133111eb;
++        h ^= h >> 31;
++        return @truncate(h);
++    }
++
++    pub fn deinit(m: *RecordMap, gpa: std.mem.Allocator) void {
++        if (m.keys.len > 0) {
++            gpa.free(m.keys);
++            gpa.free(m.vals);
++        }
++        m.* = .empty;
++    }
++
++    pub fn count(m: *const RecordMap) u32 {
++        return m.len;
++    }
++
++    pub fn capacity(m: *const RecordMap) u32 {
++        return @intCast(m.keys.len);
++    }
++
++    pub fn freeCount(m: *const RecordMap) usize {
++        return m.keys.len - m.len;
++    }
++
++    pub fn ensureUnusedCapacity(m: *RecordMap, gpa: std.mem.Allocator, extra: u32) !void {
++        const needed: u64 = @as(u64, m.len) + @as(u64, extra);
++        if (needed == 0) return;
++        const cur: u64 = m.keys.len;
++        if (cur > 0 and needed * 10 <= cur * 7 and needed < cur) return;
++        // Minimum power-of-2 capacity keeping occupancy <= 70% with at least one empty slot.
++        const min_slots = try std.math.divCeil(u64, try std.math.mul(u64, needed, 10), 7);
++        var new_cap: usize = @max(@as(usize, 16), m.keys.len);
++        while (@as(u64, new_cap) < min_slots or @as(u64, new_cap) <= needed) {
++            new_cap = try std.math.mul(usize, new_cap, 2);
++        }
++        const new_keys = try gpa.alloc(u64, new_cap);
++        errdefer gpa.free(new_keys);
++        const new_vals = try gpa.alloc(Entry, new_cap);
++        @memset(new_keys, empty_key);
++        const mask = new_cap - 1;
++        for (m.keys, m.vals) |k, v| {
++            if (k == empty_key) continue;
++            var idx = hashKey(k) & mask;
++            while (new_keys[idx] != empty_key) idx = (idx + 1) & mask;
++            new_keys[idx] = k;
++            new_vals[idx] = v;
++        }
++        const had_old = m.keys.len > 0;
++        if (had_old) {
++            gpa.free(m.keys);
++            gpa.free(m.vals);
++            m.grows += 1;
++        }
++        m.keys = new_keys;
++        m.vals = new_vals;
++    }
++
++    pub fn get(m: *const RecordMap, key: u64) ?Entry {
++        if (m.keys.len == 0 or key == empty_key) return null;
++        const mask = m.keys.len - 1;
++        var idx = hashKey(key) & mask;
++        while (true) {
++            const k = m.keys[idx];
++            if (k == key) return m.vals[idx];
++            if (k == empty_key) return null;
++            idx = (idx + 1) & mask;
++        }
++    }
++
++    pub fn getPtr(m: *RecordMap, key: u64) ?*Entry {
++        if (m.keys.len == 0 or key == empty_key) return null;
++        const mask = m.keys.len - 1;
++        var idx = hashKey(key) & mask;
++        while (true) {
++            const k = m.keys[idx];
++            if (k == key) return &m.vals[idx];
++            if (k == empty_key) return null;
++            idx = (idx + 1) & mask;
++        }
++    }
++
++    pub fn contains(m: *const RecordMap, key: u64) bool {
++        return m.get(key) != null;
++    }
++
++    pub fn putAssumeCapacity(m: *RecordMap, key: u64, val: Entry) void {
++        std.debug.assert(key != empty_key);
++        std.debug.assert(m.keys.len > 0 and m.len < m.keys.len);
++        const mask = m.keys.len - 1;
++        var idx = hashKey(key) & mask;
++        while (true) {
++            const k = m.keys[idx];
++            if (k == key) {
++                m.vals[idx] = val;
++                return;
++            }
++            if (k == empty_key) {
++                m.keys[idx] = key;
++                m.vals[idx] = val;
++                m.len += 1;
++                return;
++            }
++            idx = (idx + 1) & mask;
++        }
++    }
++
++    /// Removes `key` with backward-shift deletion so zero tombstones ever accumulate.
++    pub fn remove(m: *RecordMap, key: u64) bool {
++        if (m.keys.len == 0 or key == empty_key) return false;
++        const mask = m.keys.len - 1;
++        var hole = hashKey(key) & mask;
++        while (true) {
++            const k = m.keys[hole];
++            if (k == key) break;
++            if (k == empty_key) return false;
++            hole = (hole + 1) & mask;
++        }
++        m.len -= 1;
++        var scan = (hole + 1) & mask;
++        var shifts: u32 = 0;
++        while (m.keys[scan] != empty_key) {
++            const home = hashKey(m.keys[scan]) & mask;
++            if (((hole -% home) & mask) < ((scan -% home) & mask)) {
++                m.keys[hole] = m.keys[scan];
++                m.vals[hole] = m.vals[scan];
++                hole = scan;
++                shifts += 1;
++            }
++            scan = (scan + 1) & mask;
++        }
++        m.keys[hole] = empty_key;
++        if (shifts > m.max_shifts) m.max_shifts = shifts;
++        return true;
++    }
++};
++
+ /// One layer's shard and record cache.
+ pub const Table = struct {
+     fd: linux.fd_t,
+     direct: bool,
+     h: Header,
+     size: u64,
+-    map: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
++    map: RecordMap = .empty,
+     /// cap records, their ids, and the LRU links (head: most recent)
+     recs: []u8,
+     ids: []u64,
+@@ -61,7 +215,7 @@ pub const Table = struct {
+     used: u32 = 0,
+     head: u32 = none,
+     tail: u32 = none,
+-    /// keys removed since the map was last rehashed: each left a tombstone that a missing key's probe walks past
++    /// retained telemetry fields (zero rehashes under backward-shift RecordMap)
+     dead: u32 = 0,
+     rehashes: u64 = 0,
+     rehash_ns: u64 = 0,
+@@ -92,23 +246,9 @@ pub const Table = struct {
+         return s;
+     }
+ 
+-    /// std's tombstones never clear and keys fill 80 %: rehash at a tenth, so a tenth of the map always stays free.
++    /// Backward-shift removal leaves zero tombstones and never triggers a synchronous table rehash.
+     pub fn drop(t: *Table, x: u64) void {
+-        if (!t.map.remove(x)) return;
+-        t.dead += 1;
+-        if (@as(u64, t.dead) * 10 < t.map.capacity()) return;
+-        const t0 = nowNs();
+-        t.map.rehash(std.hash_map.AutoContext(u64){});
+-        const dt = nowNs() - t0;
+-        t.rehashes += 1;
+-        t.rehash_ns += dt;
+-        if (dt > t.rehash_max_ns) t.rehash_max_ns = dt;
+-        if (dt > 2 * std.time.ns_per_ms) {
+-            std.log.scoped(.dsv41).info("engram: slow layer {d} map rehash {d:.2} ms (rehashes={d}, used={d})", .{
+-                t.h.layer, @as(f64, @floatFromInt(dt)) / 1e6, t.rehashes, t.used,
+-            });
+-        }
+-        t.dead = 0;
++        _ = t.map.remove(x);
+     }
+ };
+ 
+@@ -298,14 +438,18 @@ pub fn tableStorage(gpa: std.mem.Allocator, fd: linux.fd_t, direct: bool, h: Hea
+     const prev = try gpa.alloc(u32, cap);
+     errdefer gpa.free(prev);
+     const next = try gpa.alloc(u32, cap);
+-    const t: Table = .{ .fd = fd, .direct = direct, .h = h, .size = size, .recs = recs, .ids = ids, .prev = prev, .next = next };
++    errdefer gpa.free(next);
++    var map: RecordMap = .empty;
++    errdefer map.deinit(gpa);
++    if (cap > 0) try map.ensureUnusedCapacity(gpa, cap);
++    const t: Table = .{ .fd = fd, .direct = direct, .h = h, .size = size, .map = map, .recs = recs, .ids = ids, .prev = prev, .next = next };
+     return t;
+ }
+ 
+ pub fn closeTable(r: *Rows, t: *Table) void {
+-    if (t.rehashes > 0) {
+-        std.log.scoped(.dsv41).info("engram: layer {d} map rehashes={d}, total={d:.2} ms, max={d:.2} ms", .{
+-            t.h.layer, t.rehashes, @as(f64, @floatFromInt(t.rehash_ns)) / 1e6, @as(f64, @floatFromInt(t.rehash_max_ns)) / 1e6,
++    if (t.map.grows > 0 or t.map.max_shifts > 0) {
++        std.log.scoped(.dsv41).info("engram: layer {d} map cap={d}, used={d}, grows={d}, max_shifts={d}, rehashes=0", .{
++            t.h.layer, t.map.capacity(), t.used, t.map.grows, t.map.max_shifts,
+         });
+     }
+     _ = linux.close(t.fd);
+diff --git a/zig/src/families/deepseek_v41/engram_rows_test.zig b/zig/src/families/deepseek_v41/engram_rows_test.zig
+index 8c10260e..8d9081f4 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_test.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_test.zig
+@@ -331,11 +331,7 @@ test "engram lookback: the tail, then the kept rows of the window in flight" {
+ 
+ /// Slots of the record map that hold neither a key nor a tombstone: a lookup that misses probes until it finds one.
+ fn freeSlots(r: *const er.Rows) usize {
+-    const m = &r.tables[0].map;
+-    const meta = m.metadata orelse return 0;
+-    var n: usize = 0;
+-    for (meta[0..m.capacity()]) |x| n += @intFromBool(x.isFree());
+-    return n;
++    return r.tables[0].map.freeCount();
+ }
+ 
+ test "engram rows: a long run of bulk reads and evictions leaves the record map free slots (no probe of the whole map)" {
+-- 
+2.43.0
+

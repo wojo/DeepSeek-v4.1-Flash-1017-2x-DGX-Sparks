@@ -1,0 +1,228 @@
+From f72a23cc0c25712c6050169307f0588035759f63 Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Sun, 13 Dec 2026 13:53:20 +0200
+Subject: [PATCH 31/34] x3ld_epi/router_glue/dspark: post-store L2 discard,
+ pruned-slot guard, vec rot_in, unlock DRAFT_TOPP for top_p=1
+
+---
+ zig/kernels/cuda/deepseek_v41/router_glue.cu  | 20 +++++--
+ zig/kernels/cuda/exl3_block/exl3_experts.cu   | 10 +++-
+ zig/kernels/cuda/exl3_block/x3ld_epi.cu       | 57 +++++++++++++++----
+ .../families/deepseek_v41/draft/dspark.zig    |  2 +-
+ zig/src/families/deepseek_v41/dspark_dev.zig  |  2 +-
+ 5 files changed, 72 insertions(+), 19 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/router_glue.cu b/zig/kernels/cuda/deepseek_v41/router_glue.cu
+index 0499c9f7..4c0c301e 100644
+--- a/zig/kernels/cuda/deepseek_v41/router_glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/router_glue.cu
+@@ -111,11 +111,23 @@ extern "C" __global__ void __launch_bounds__(1024) router_group_rot(
+     const half* suh = (mat ? suh1 : suh0) + (size_t)e * K + blk * 128 + 4 * lane;
+     const __nv_bfloat16* xr = reinterpret_cast<const __nv_bfloat16*>(x)
+         + (size_t)row * x_stride + blk * 128 + 4 * lane;
++    const uint2 xv = __ldg(reinterpret_cast<const uint2*>(xr));
++    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh));
++    const __nv_bfloat162 x0 = *reinterpret_cast<const __nv_bfloat162*>(&xv.x);
++    const __nv_bfloat162 x1 = *reinterpret_cast<const __nv_bfloat162*>(&xv.y);
++    const half2 s0 = *reinterpret_cast<const half2*>(&sv.x);
++    const half2 s1 = *reinterpret_cast<const half2*>(&sv.y);
+     float v[4];
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) v[j] = __bfloat162float(xr[j]) * __half2float(suh[j]);
++    v[0] = __bfloat162float(__low2bfloat16(x0)) * __half2float(__low2half(s0));
++    v[1] = __bfloat162float(__high2bfloat16(x0)) * __half2float(__high2half(s0));
++    v[2] = __bfloat162float(__low2bfloat16(x1)) * __half2float(__low2half(s1));
++    v[3] = __bfloat162float(__high2bfloat16(x1)) * __half2float(__high2half(s1));
+     fwht128(v, lane);
+     half* o = (mat ? out1 : out0) + (size_t)p * K + blk * 128 + 4 * lane;
+-#pragma unroll
+-    for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
++    const half2 o0 = __halves2half2(__float2half_rn(v[0] * HAD_SCALE), __float2half_rn(v[1] * HAD_SCALE));
++    const half2 o1 = __halves2half2(__float2half_rn(v[2] * HAD_SCALE), __float2half_rn(v[3] * HAD_SCALE));
++    uint2 ov;
++    ov.x = *reinterpret_cast<const uint32_t*>(&o0);
++    ov.y = *reinterpret_cast<const uint32_t*>(&o1);
++    *reinterpret_cast<uint2*>(o) = ov;
+ }
+diff --git a/zig/kernels/cuda/exl3_block/exl3_experts.cu b/zig/kernels/cuda/exl3_block/exl3_experts.cu
+index 45ce978f..4512a7a8 100644
+--- a/zig/kernels/cuda/exl3_block/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_block/exl3_experts.cu
+@@ -107,13 +107,19 @@ __global__ void rot_in_kernel(const TIN* __restrict__ x, int x_stride, const int
+     const int lane = threadIdx.x;
+     const half* suh = (mat ? suh1 : suh0) + (size_t)e * K + blk * 128 + 4 * lane;
+     const TIN* xr = x + (size_t)row * x_stride + blk * 128 + 4 * lane;
++    const uint2 xv = __ldg(reinterpret_cast<const uint2*>(xr));
++    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(suh));
++    const TIN* xp = reinterpret_cast<const TIN*>(&xv);
++    const half* sp = reinterpret_cast<const half*>(&sv);
+     float v[4];
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) v[j] = to_f<TIN>(xr[j]) * __half2float(suh[j]);
++    for (int j = 0; j < 4; ++j) v[j] = to_f<TIN>(xp[j]) * __half2float(sp[j]);
+     fwht128(v, lane);
+     half* o = (mat ? out1 : out0) + (size_t)p * K + blk * 128 + 4 * lane;
++    half ob[4];
+ #pragma unroll
+-    for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
++    for (int j = 0; j < 4; ++j) ob[j] = __float2half_rn(v[j] * HAD_SCALE);
++    *reinterpret_cast<uint2*>(o) = *reinterpret_cast<const uint2*>(ob);
+ }
+ 
+ __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index 79cdfa28..aad6774a 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -69,6 +69,16 @@ __device__ __forceinline__ void gateup_block(const float* __restrict__ Z, int e,
+     half* o = xd + (size_t)p * N + n;
+ #pragma unroll
+     for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++    __syncwarp();
++    if ((reinterpret_cast<uintptr_t>(Z) & 127u) == 0u) {
++        for (int ci = lane; ci < 8 * SK; ci += 32) {
++            const int ms = ci >> 2, cl = ci & 3;
++            const float* zp = Z + ((size_t)ms * P + p) * N + blk * 128 + cl * 32;
++            asm volatile("discard.global.L2 [%0], 128;" :: "l"(zp) : "memory");
++        }
++    }
++#endif
+ }
+ 
+ // MODE 0: gate/up + gateup_epilogue; 1: down + down_combine (OutT the combine's output).
+@@ -97,8 +107,13 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+ 
+     __shared__ int rows_sh[16];
+     __shared__ int last_sh[16];
++    __shared__ int nrows_sh;
+     __shared__ __align__(16) float red[W][16][NT * 16];
+     if (threadIdx.x < 16) rows_sh[threadIdx.x] = code >= 0 ? (code >> 5) * slots + (code & 31) : -1;
++    if (warp == 0) {
++        const unsigned mask = __ballot_sync(0xffffffffu, threadIdx.x < 16 && code >= 0);
++        if (lane == 0) nrows_sh = mask ? (32 - __clz(mask)) : 0;
++    }
+ 
+     const uint32_t* T = reinterpret_cast<const uint32_t*>(mat ? TP1[e] : TP0[e]);
+     const int k2 = mat ? K2_1[e] : K2_0[e];
+@@ -146,21 +161,26 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+     }
+ 
+     const int g = lane >> 2, t = lane & 3;
++    const int nr = nrows_sh;
+ #pragma unroll
+     for (int i = 0; i < NT; ++i)
+ #pragma unroll
+         for (int h = 0; h < 2; ++h) {
+             const int col = i * 16 + h * 8 + 2 * t;
+-            red[warp][g][col] = acc[i][h][0];
+-            red[warp][g][col + 1] = acc[i][h][1];
+-            red[warp][g + 8][col] = acc[i][h][2];
+-            red[warp][g + 8][col + 1] = acc[i][h][3];
++            if (g < nr) {
++                red[warp][g][col] = acc[i][h][0];
++                red[warp][g][col + 1] = acc[i][h][1];
++            }
++            if (g + 8 < nr) {
++                red[warp][g + 8][col] = acc[i][h][2];
++                red[warp][g + 8][col + 1] = acc[i][h][3];
++            }
+         }
+     __syncthreads();
+ 
+     if constexpr (MODE == 0) {
+         // ---- Z as ld_kernel stores it ----
+-        for (int idx = threadIdx.x; idx < 16 * NT * 16; idx += W * 32) {
++        for (int idx = threadIdx.x; idx < nr * NT * 16; idx += W * 32) {
+             const int row = idx / (NT * 16), col = idx % (NT * 16);
+             const int r = rows_sh[row];
+             if (r < 0) continue;
+@@ -182,7 +202,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         __syncthreads();
+         if (!last_sh[0]) return;
+         __threadfence();
+-        for (int row = warp; row < 16; row += W) {
++        for (int row = warp; row < nr; row += W) {
+             const int p = rows_sh[row];
+             if (p < 0) continue;
+             const int ep = a.pick[p];
+@@ -192,7 +212,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+     } else {
+         // ---- down_combine's per-slot part from the complete Z in shared memory (SK 1) ----
+         const int n = blockIdx.x * 128 + 4 * lane;
+-        for (int row = warp; row < 16; row += W) {
++        for (int row = warp; row < nr; row += W) {
+             const int p = rows_sh[row];
+             if (p < 0) continue;
+             const int ep = a.pick[p];
+@@ -215,7 +235,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         // ---- a ticket per (row, block): the arrival of the row's last live slot combines it ----
+         __threadfence();
+         __syncthreads();
+-        if (threadIdx.x < 16) {
++        if (threadIdx.x < nr) {
+             int last = 0;
+             const int p = rows_sh[threadIdx.x];
+             if (p >= 0 && a.pick[p] >= 0 && a.pick[p] < a.E) {
+@@ -235,7 +255,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         bool fenced = false;
+         OutT* out = reinterpret_cast<OutT*>(a.out);
+         const int d = blockIdx.x * 128 + threadIdx.x;                // a column a thread
+-        for (int i = 0; i < 16; ++i) {
++        for (int i = 0; i < nr; ++i) {
+             if (!last_sh[i]) continue;                               // CTA-uniform
+             if (!fenced) {
+                 __threadfence();
+@@ -243,9 +263,24 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+             }
+             const int r = rows_sh[i] / slots;
+             float acc1 = 0.f;
+-            for (int q = 0; q < slots; ++q)
+-                acc1 = fmaf(a.wts[r * slots + q], __ldcg(a.y + ((size_t)r * slots + q) * N + d), acc1);
++            for (int q = 0; q < slots; ++q) {
++                const float w = a.wts[r * slots + q];
++                if (w != 0.f) acc1 = fmaf(w, __ldcg(a.y + ((size_t)r * slots + q) * N + d), acc1);
++            }
+             store_out(out + (size_t)r * N + d, acc1);
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
++            __syncthreads();
++            if ((reinterpret_cast<uintptr_t>(a.y) & 127u) == 0u) {
++                for (int ci = threadIdx.x; ci < 4 * slots; ci += W * 32) {
++                    const int q = ci >> 2, cl = ci & 3;
++                    const int eq = a.pick[r * slots + q];
++                    if (eq >= 0 && eq < a.E) {
++                        const float* yp = a.y + ((size_t)r * slots + q) * N + blockIdx.x * 128 + cl * 32;
++                        asm volatile("discard.global.L2 [%0], 128;" :: "l"(yp) : "memory");
++                    }
++                }
++            }
++#endif
+         }
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/draft/dspark.zig b/zig/src/families/deepseek_v41/draft/dspark.zig
+index f8f5f608..7559106f 100644
+--- a/zig/src/families/deepseek_v41/draft/dspark.zig
++++ b/zig/src/families/deepseek_v41/draft/dspark.zig
+@@ -231,7 +231,7 @@ pub fn chain(scratch: Allocator, m: Markov, ids: []const i32, base: []const f32,
+     if (hid != null and m.conf != null) m.hidDots(hid.?[0 .. d * drafts.len], drafts.len, hp);
+     const prop = proposalCalibration();
+     var p_eff = params;
+-    if (p_eff.sampled and p_eff.top_p > 0.0 and p_eff.top_p < 1.0 and prop.top_p > 0.0) p_eff.top_p = prop.top_p;
++    if (p_eff.sampled and p_eff.top_p > 0.0 and p_eff.top_p <= 1.0 and prop.top_p > 0.0) p_eff.top_p = prop.top_p;
+     var prev = anchor;
+     for (drafts, conf, 0..) |*t, *q, i| {
+         const row_ids = ids[i * c ..][0..c];
+diff --git a/zig/src/families/deepseek_v41/dspark_dev.zig b/zig/src/families/deepseek_v41/dspark_dev.zig
+index 824f4327..6afe1029 100644
+--- a/zig/src/families/deepseek_v41/dspark_dev.zig
++++ b/zig/src/families/deepseek_v41/dspark_dev.zig
+@@ -488,7 +488,7 @@ pub const Chain = struct {
+         const hs: []SlotT = @alignCast(std.mem.bytesAsSlice(SlotT, x.slots_host.?.bytes[0 .. S * @sizeOf(SlotT)]));
+         const prop = dspark.proposalCalibration();
+         for (anchors, params, 0..) |an, p, j| {
+-            const eff_top_p = if (p.sampled and p.top_p > 0.0 and p.top_p < 1.0 and prop.top_p > 0.0) prop.top_p else p.top_p;
++            const eff_top_p = if (p.sampled and p.top_p > 0.0 and p.top_p <= 1.0 and prop.top_p > 0.0) prop.top_p else p.top_p;
+             hs[j] = .{
+                 .seed = p.seed,
+                 .pos0 = p.pos0,

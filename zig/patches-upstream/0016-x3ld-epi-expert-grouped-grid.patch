@@ -1,0 +1,85 @@
+diff --git a/zig/kernels/cuda/exl3_block/x3ld_epi.cu b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+index 3c5da623..79cdfa28 100644
+--- a/zig/kernels/cuda/exl3_block/x3ld_epi.cu
++++ b/zig/kernels/cuda/exl3_block/x3ld_epi.cu
+@@ -81,11 +81,11 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                                          int SK, int maxm, int slots, const Epi& a) {
+     static_assert(NT == 8, "a CTA's columns are one 128-column Hadamard block");
+     // ---- ld_kernel<CB, NT, PD, LO, HI, 0>, verbatim but for the Z store in MODE 1 ----
+-    const int u = blockIdx.x;
++    const int u = blockIdx.z;
+     const int MT = (maxm + 15) / 16;
+-    const int mtile = blockIdx.z % MT;
+-    const int split = (blockIdx.z / MT) % SK;
+-    const int mat = blockIdx.z / MT / SK;
++    const int mtile = blockIdx.y % MT;
++    const int split = (blockIdx.y / MT) % SK;
++    const int mat = blockIdx.y / MT / SK;
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+ 
+     const int cnt = __ldcg(ucount);
+@@ -106,7 +106,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+     const int KT = K >> 4, NTILES = N >> 4;
+     const int per_split = KT / SK, per_warp = per_split / W;
+     const int kt0 = split * per_split + warp * per_warp;
+-    const int nt0 = blockIdx.y * NT;
++    const int nt0 = blockIdx.x * NT;
+     uint32_t* stage = reinterpret_cast<uint32_t*>(&red[warp][0][0]);
+ 
+     float acc[NT][2][4];
+@@ -173,8 +173,8 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         __threadfence();
+         __syncthreads();
+         if (threadIdx.x == 0) {
+-            int* tk = a.ticket + ((size_t)u * MT + mtile) * gridDim.y + blockIdx.y;
+-            const int arrivals = gridDim.z / MT;                     // mats x SK
++            int* tk = a.ticket + ((size_t)u * MT + mtile) * gridDim.x + blockIdx.x;
++            const int arrivals = gridDim.y / MT;                     // mats x SK
+             const int last = atomicAdd(tk, 1) == arrivals - 1;
+             if (last) *tk = 0;                                       // every arrival is in: back to zero
+             last_sh[0] = last;
+@@ -187,11 +187,11 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+             if (p < 0) continue;
+             const int ep = a.pick[p];
+             if (ep < 0 || ep >= a.E) continue;                       // gateup_epilogue_kernel's exit
+-            gateup_block(Z, ep, a.sv0, a.sv1, a.sd, a.xd, p, blockIdx.y, lane, P, N, SK, a.limit, a.act_mode);
++            gateup_block(Z, ep, a.sv0, a.sv1, a.sd, a.xd, p, blockIdx.x, lane, P, N, SK, a.limit, a.act_mode);
+         }
+     } else {
+         // ---- down_combine's per-slot part from the complete Z in shared memory (SK 1) ----
+-        const int n = blockIdx.y * 128 + 4 * lane;
++        const int n = blockIdx.x * 128 + 4 * lane;
+         for (int row = warp; row < 16; row += W) {
+             const int p = rows_sh[row];
+             if (p < 0) continue;
+@@ -225,7 +225,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+                     const int eq = a.pick[r * slots + q];
+                     live += eq >= 0 && eq < a.E;
+                 }
+-                int* tk = a.ticket + (size_t)r * gridDim.y + blockIdx.y;
++                int* tk = a.ticket + (size_t)r * gridDim.x + blockIdx.x;
+                 last = atomicAdd(tk, 1) == live - 1;
+                 if (last) *tk = 0;
+             }
+@@ -234,7 +234,7 @@ __device__ __forceinline__ void epi_body(const half* __restrict__ X0, const half
+         __syncthreads();
+         bool fenced = false;
+         OutT* out = reinterpret_cast<OutT*>(a.out);
+-        const int d = blockIdx.y * 128 + threadIdx.x;                // a column a thread
++        const int d = blockIdx.x * 128 + threadIdx.x;                // a column a thread
+         for (int i = 0; i < 16; ++i) {
+             if (!last_sh[i]) continue;                               // CTA-uniform
+             if (!fenced) {
+diff --git a/zig/src/cuda/exl3_block_exl3.zig b/zig/src/cuda/exl3_block_exl3.zig
+index d2bf09f6..b0ffeb16 100644
+--- a/zig/src/cuda/exl3_block_exl3.zig
++++ b/zig/src/cuda/exl3_block_exl3.zig
+@@ -344,7 +344,7 @@ pub const Ops = struct {
+         var a: cuda.Args = .{};
+         g.add(&a);
+         a.add(epi);
+-        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, .{ g.nexp, g.N / 128, g.mats * g.SK * mt }, 128, 0, false, &a);
++        try go(o.f.epi[@backingInt(kind)][c.pd][c.range], o.s, .{ g.N / 128, g.mats * g.SK * mt, g.nexp }, 128, 0, false, &a);
+     }
+ 
+     /// x3pf (expert_prefill.grouped): the same Z, MTL member tiles a program.

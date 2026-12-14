@@ -1,0 +1,134 @@
+From 859794f9ffc20b2dbb9f5290b24d8630bc4e9b07 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:28:26 +0200
+Subject: [PATCH 45/50] dsv41: exact nucleus certification ordering before
+ device-start DSpark and mixed-batch armed clear
+
+---
+ .../deepseek_v41/dspark_gpu_device.zig        |  4 ++
+ .../deepseek_v41/dspark_slots_device.zig      | 10 +++-
+ .../families/deepseek_v41/sampling_gpu.zig    | 49 +++++++++++++++----
+ 3 files changed, 52 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu_device.zig b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+index 5162a22f..5e6453ef 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+@@ -34,6 +34,10 @@ pub fn afterPick(ctx: *anyopaque, pick: fwd.Forward.PickDevice) anyerror!void {
+ /// after_sample, every rank: the window's accept on the device (ds_accept_rows), then the pass as afterPick.
+ pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void {
+     const x: *GpuPass = @ptrCast(@alignCast(ctx));
++    if (chosen == 0 or n == 0) {
++        x.armed = null;
++        return;
++    }
+     const a = x.armed orelse return;
+     if (!a.sampled) return;
+     x.armed = null;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 0c6a8fde..63c5190b 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -75,6 +75,10 @@ pub fn afterPick(ctx: *anyopaque, pick: fwd.Forward.PickDevice) anyerror!void {
+ /// After a sampled call's device choice (every rank): a sampled armed slot gets its rows; the round may start.
+ pub fn afterSample(ctx: *anyopaque, row0: u32, n: u32, chosen: u64) anyerror!void {
+     const x: *SlotPass = @ptrCast(@alignCast(ctx));
++    if (chosen == 0 or n == 0) {
++        x.armed = @splat(null);
++        return;
++    }
+     const b = x.bat orelse return;
+     for (&x.armed, 0..) |*am, sl| if (am.*) |*a| if (a.sampled) {
+         const pd = b.pend[sl] orelse continue;
+@@ -135,8 +139,10 @@ pub fn tryLaunch(x: *SlotPass) !void {
+     try cuda.DeviceBuffer.uploadAsync(.{ .d = r.d, .ptr = dev + 8 * scr_segs, .len = 8 * (scr_acc - scr_segs) }, 0, std.mem.sliceAsBytes(h[scr_segs..scr_acc]), r.stream.handle);
+     const ops = r.kernels.others(r.stream);
+     try ops.dsAcceptRows(dev + 8 * scr_picks, dev + 8 * scr_ids, dev + 8 * scr_segs, k, dev + 8 * scr_acc);
+-    try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.hscr.?.bytes.ptr + 8 * scr_acc, dev + 8 * scr_acc, 8 * 3 * k, r.stream.handle), "cuMemcpyDtoHAsync");
+-    try x.staged.?.record(r.stream);
++    if (x.f.comm.rank() == 0 or x.f.link == null) {
++        try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.hscr.?.bytes.ptr + 8 * scr_acc, dev + 8 * scr_acc, 8 * 3 * k, r.stream.handle), "cuMemcpyDtoHAsync");
++        try x.staged.?.record(r.stream);
++    }
+     // each slot's whole window into its rings: overlapped from the taps mark when recorded, else here in the stream
+     if (x.side != null and b.marked) {
+         try x.ingestRound(slots[0..k], true);
+diff --git a/zig/src/families/deepseek_v41/sampling_gpu.zig b/zig/src/families/deepseek_v41/sampling_gpu.zig
+index 8c50a722..e029d149 100644
+--- a/zig/src/families/deepseek_v41/sampling_gpu.zig
++++ b/zig/src/families/deepseek_v41/sampling_gpu.zig
+@@ -186,8 +186,21 @@ pub const GpuSampler = struct {
+         if (ops.f.vs_choose == null or W * k > kops.glue.vs_max) return false;
+         const r0 = segs[0].row0;
+         var any = false;
+-        for (segs, x.seg_pos0) |g, p0| any = any or (p0 != null and !isNucleusRow(g.s));
+-        if (!any) return false;
++        var skipped_nuc = false;
++        for (segs, x.seg_pos0) |g, p0| {
++            if (p0 != null and !isNucleusRow(g.s)) any = true;
++            if (p0 != null and isNucleusRow(g.s)) skipped_nuc = true;
++        }
++        if (!any) {
++            if (skipped_nuc) try h.run(h.ctx, segs[0].row0, 0, 0);
++            return false;
++        }
++        if (skipped_nuc) {
++            // Mixed top_k + nucleus batch: cancel armed device start symmetrically on both ranks so
++            // nucleus segments never leave stale a.chosen == false entries in SlotPass.armed.
++            try h.run(h.ctx, segs[0].row0, 0, 0);
++            return false;
++        }
+         try x.ensureDevice(host.len, n);
+         try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(x.pinned.?.bytes.ptr, gathered, host.len, r.stream.handle), "cuMemcpyDtoHAsync");
+         try x.done.?.record(r.stream);
+@@ -433,15 +446,9 @@ pub const GpuSampler = struct {
+         const st_host: []i64 = @alignCast(std.mem.bytesAsSlice(i64, x.pinned.?.bytes[cho_off..][0 .. 8 * n]));
+         try r.d.check(r.d.api.cuMemcpyDtoHAsync_v2(@ptrCast(st_host.ptr), x.status_dev.?.ptr, 8 * n, stream.handle), "cuMemcpyDtoHAsync");
+         try x.done.?.record(stream);
+-        if (f.after_sample) |h| {
+-            for (segs) |g| {
+-                const a = g.row0 - r0;
+-                try h.run(h.ctx, g.row0, g.n, x.chosen.?.ptr + 8 * @as(u64, a));
+-            }
+-        }
+         try x.done.?.synchronize();
+ 
+-        // Tier-2 exact GPU nucleus certification (0046) on non-EMC failed Tier-1 rows.
++        // Tier-2 exact GPU nucleus certification on non-EMC failed Tier-1 rows, BEFORE launching DSpark (0046).
+         if (use_fast and !use_emc_nuc and x.gpu.fns.nuc_top3 != null) {
+             var fail_buf: [64]i32 = undefined;
+             var n_fail: usize = 0;
+@@ -475,6 +482,30 @@ pub const GpuSampler = struct {
+             }
+         }
+ 
++        // Launch device-started DSpark ONLY after every segment row is certified (Tier-1 or Tier-2).
++        // If any row falls through to Tier-3 wholeRow, symmetrically clear armed state on both ranks.
++        if (f.after_sample) |h| {
++            var all_cert = true;
++            for (segs) |g| {
++                const a = g.row0 - r0;
++                for (0..g.n) |i| {
++                    if (st_host[a + i] < 0) {
++                        all_cert = false;
++                        break;
++                    }
++                }
++                if (!all_cert) break;
++            }
++            if (all_cert) {
++                for (segs) |g| {
++                    const a = g.row0 - r0;
++                    try h.run(h.ctx, g.row0, g.n, x.chosen.?.ptr + 8 * @as(u64, a));
++                }
++            } else {
++                try h.run(h.ctx, segs[0].row0, 0, 0);
++            }
++        }
++
+         x.p.whole_rows = 0;
+         const EmcP = @import("draft/iface.zig").EmcProposal;
+         for (segs, pos0) |g, p0_opt| {
+-- 
+2.43.0
+

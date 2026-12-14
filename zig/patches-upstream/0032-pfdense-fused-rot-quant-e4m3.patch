@@ -1,0 +1,284 @@
+From f2a9c9b21cf2bdfb864accdf9d80ff691a050bd9 Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Sun, 13 Dec 2026 12:12:59 +0200
+Subject: [PATCH 32/34] pfdense: fuse rot_in + quant_e4m3 into single 1-CTA/row
+ SMEM kernel (bit-exact, 1.6-2.3x faster)
+
+---
+ zig/kernels/cuda/exl3_block/pfdense.cuh       | 80 +++++++++++++++++++
+ zig/kernels/cuda/exl3_block/pfdense_k10.cu    |  5 ++
+ .../families/deepseek_v41/block_prefill.zig   | 32 +++++---
+ zig/src/families/deepseek_v41/kernels_ops.zig | 38 +++++++++
+ .../families/deepseek_v41/kernels_replay.zig  |  2 +-
+ .../deepseek_v41/kernels_replay_ops.zig       | 17 +++-
+ 6 files changed, 161 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_block/pfdense.cuh b/zig/kernels/cuda/exl3_block/pfdense.cuh
+index c8fee769..c4ea81b1 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense.cuh
++++ b/zig/kernels/cuda/exl3_block/pfdense.cuh
+@@ -579,6 +579,86 @@ __device__ __forceinline__ void pfd_quant_e4m3_body(const half* __restrict__ xh,
+     }
+ }
+ 
++// Fused rot_in + quant_e4m3 (bit-identical to rot_in_kernel -> pfd_quant_e4m3_body; eliminates 6*M*K global traffic).
++// 1 CTA per row, 256 threads (8 warps), dynamic SMEM = K * sizeof(half) (requires K % 128 == 0, K <= 16384).
++__device__ __forceinline__ void pfd_rot_quant_e4m3_body(const void* __restrict__ x, int x_dtype,
++                                                        const half* __restrict__ suh, uint8_t* __restrict__ x8,
++                                                        float* __restrict__ xsc, int M, int K) {
++    const int row = blockIdx.x;
++    if (row >= M) return;
++    extern __shared__ __align__(16) half sm_xh[];
++    __shared__ float sm_max[8];
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int nblk = K >> 7;
++    float amax = 0.0f;
++    for (int blk = warp; blk < nblk; blk += 8) {
++        const int col = blk * 128 + 4 * lane;
++        const size_t xi = (size_t)row * K + col;
++        float v[4];
++        if (x_dtype == 1) { // BF16
++            const uint2 u = __ldg(reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(x) + xi));
++            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
++            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
++            v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
++        } else if (x_dtype == 0) { // F16
++            const uint2 u = __ldg(reinterpret_cast<const uint2*>(static_cast<const half*>(x) + xi));
++            const float2 a = __half22float2(*reinterpret_cast<const half2*>(&u.x));
++            const float2 b = __half22float2(*reinterpret_cast<const half2*>(&u.y));
++            v[0] = a.x; v[1] = a.y; v[2] = b.x; v[3] = b.y;
++        } else { // F32
++            const float4 u = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(x) + xi));
++            v[0] = u.x; v[1] = u.y; v[2] = u.z; v[3] = u.w;
++        }
++        const uint2 su = __ldg(reinterpret_cast<const uint2*>(suh + col));
++        const float2 sa = __half22float2(*reinterpret_cast<const half2*>(&su.x));
++        const float2 sb = __half22float2(*reinterpret_cast<const half2*>(&su.y));
++        v[0] *= sa.x; v[1] *= sa.y; v[2] *= sb.x; v[3] *= sb.y;
++        fwht128(v, lane);
++        const half2 h0 = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
++        const half2 h1 = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
++        uint2 hu;
++        hu.x = *reinterpret_cast<const uint32_t*>(&h0);
++        hu.y = *reinterpret_cast<const uint32_t*>(&h1);
++        *reinterpret_cast<uint2*>(sm_xh + col) = hu;
++        const float2 f0 = __half22float2(h0);
++        const float2 f1 = __half22float2(h1);
++        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++    if (lane == 0) sm_max[warp] = amax;
++    __syncthreads();
++    if (warp == 0) {
++        float m = (lane < 8) ? sm_max[lane] : 0.0f;
++#pragma unroll
++        for (int off = 4; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
++        if (lane == 0) {
++            const float sc = fmaxf(m, 1e-12f) / 448.0f;
++            sm_max[0] = 1.0f / sc;
++            xsc[row] = sc;
++        }
++    }
++    __syncthreads();
++    const float inv_s = sm_max[0];
++    uint8_t* orow = x8 + (size_t)row * K;
++    const int q = lane & 3, base = lane & ~3;
++    for (int col = threadIdx.x * 4; col < K; col += 256 * 4) {
++        const uint2 raw = *reinterpret_cast<const uint2*>(sm_xh + col);
++        const half2 h0 = *reinterpret_cast<const half2*>(&raw.x);
++        const half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
++        const float2 f0 = __half22float2(h0);
++        const float2 f1 = __half22float2(h1);
++        const __nv_fp8_storage_t b0 = __nv_cvt_float_to_fp8(f0.x * inv_s, __NV_SATFINITE, __NV_E4M3);
++        const __nv_fp8_storage_t b1 = __nv_cvt_float_to_fp8(f0.y * inv_s, __NV_SATFINITE, __NV_E4M3);
++        const __nv_fp8_storage_t b2 = __nv_cvt_float_to_fp8(f1.x * inv_s, __NV_SATFINITE, __NV_E4M3);
++        const __nv_fp8_storage_t b3 = __nv_cvt_float_to_fp8(f1.y * inv_s, __NV_SATFINITE, __NV_E4M3);
++        const uint32_t p = (uint32_t)b0 | ((uint32_t)b1 << 8) | ((uint32_t)b2 << 16) | ((uint32_t)b3 << 24);
++        const uint32_t pa = __shfl_sync(0xffffffffu, p, base | (q >> 1));
++        const uint32_t pb = __shfl_sync(0xffffffffu, p, base | ((q >> 1) + 2));
++        *reinterpret_cast<uint32_t*>(orow + col) = (q & 1) ? __byte_perm(pa, pb, 0x7632) : __byte_perm(pa, pb, 0x5410);
++    }
++}
++
+ template <int K2, bool LANES>
+ __device__ __forceinline__ void pfd_fp8_body(const Args a, const float* __restrict__ xsc) {
+     constexpr int BM = 128, WM = 4, WN = 2, NW = 8, THREADS = 256, MT = 2, NT = 4;
+diff --git a/zig/kernels/cuda/exl3_block/pfdense_k10.cu b/zig/kernels/cuda/exl3_block/pfdense_k10.cu
+index 104392f4..bc348d05 100644
+--- a/zig/kernels/cuda/exl3_block/pfdense_k10.cu
++++ b/zig/kernels/cuda/exl3_block/pfdense_k10.cu
+@@ -22,6 +22,11 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_pfd_quant_e4m3(
+     const half* __restrict__ xh, uint8_t* __restrict__ x8, float* __restrict__ xsc, int M, int K) {
+     dsv41_pfd::pfd_quant_e4m3_body(xh, x8, xsc, M, K);
+ }
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_pfd_rot_quant_e4m3(
++    const void* __restrict__ x, int x_dtype, const half* __restrict__ suh,
++    uint8_t* __restrict__ x8, float* __restrict__ xsc, int M, int K) {
++    dsv41_pfd::pfd_rot_quant_e4m3_body(x, x_dtype, suh, x8, xsc, M, K);
++}
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_pfd_fp8_k10(
+     const dsv41_pfd::Args a, const float* __restrict__ xsc) {
+     dsv41_pfd::pfd_fp8_body<10, false>(a, xsc);
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index e80b9a64..916f197e 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -195,7 +195,9 @@ pub const Seg = struct {
+         const nb = @divExact(n, 128);
+         const blk_words = @divExact(k, 16) * 8 * tw;
+         const xh = try e.buf("s.pf.xh", .{}, .f16, &.{ m, k });
+-        try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, try e.weight("{s}.suh", .{w}, .f16, &.{k}), xh });
++        const suh = try e.weight("{s}.suh", .{w}, .f16, &.{k});
++        const fuse_rot_fp8 = (k2 == 10 or k2 == 12) and m >= 128 and @rem(k, 128) == 0 and k <= 16384 and @rem(n, 128) == 0;
++        if (!fuse_rot_fp8) try e.ext("tensorfold_exl3_linear_v4.rot_in", &.{ x, suh, xh });
+         const st = dense.strides(@intCast(k), k2);
+         const words: Arg, const sk: i64, const snb: i64 = switch (form) {
+             .lanes => .{ try e.view(.{ .buf = try e.fmt("s.{s}.lanes", .{w}) }, .i32, &.{ nb, @divExact(k, 16), 8, tw }, &.{ blk_words, 8 * tw, tw, 1 }, 0), st[0], st[1] },
+@@ -206,14 +208,26 @@ pub const Seg = struct {
+             .stored => .{ try e.view(.{ .weight = try e.fmt("{s}.trellis", .{w}) }, .i32, &.{ @divExact(k, 16), @divExact(n, 16), tw }, &.{ @divExact(n, 16) * tw, tw, 1 }, 0), @divExact(n, 16) * tw, 8 * tw },
+         };
+         const c = p.pick(@intCast(k), @intCast(n), k2, @intCast(m));
+-        try e.ext("tf_dsv41_pfdense_v1.gemm", &.{
+-            xh,                                                                words,
+-            .{ .i = sk },                                                      .{ .i = snb },
+-            try e.weight("{s}.svh", .{w}, .f16, &.{n}),                        .none,
+-            try e.view(y.role, y.dt, &.{ m, n }, &.{ y.stride, 1 }, y.offset), .{ .i = k2 },
+-            .{ .b = form == .lanes },                                          .{ .i = c[0] },
+-            .{ .i = c[1] },
+-        });
++        if (fuse_rot_fp8) {
++            try e.ext("tf_dsv41_pfdense_v1.gemm", &.{
++                xh,                                                                words,
++                .{ .i = sk },                                                      .{ .i = snb },
++                try e.weight("{s}.svh", .{w}, .f16, &.{n}),                        .none,
++                try e.view(y.role, y.dt, &.{ m, n }, &.{ y.stride, 1 }, y.offset), .{ .i = k2 },
++                .{ .b = form == .lanes },                                          .{ .i = c[0] },
++                .{ .i = c[1] },                                                    x,
++                suh,
++            });
++        } else {
++            try e.ext("tf_dsv41_pfdense_v1.gemm", &.{
++                xh,                                                                words,
++                .{ .i = sk },                                                      .{ .i = snb },
++                try e.weight("{s}.svh", .{w}, .f16, &.{n}),                        .none,
++                try e.view(y.role, y.dt, &.{ m, n }, &.{ y.stride, 1 }, y.offset), .{ .i = k2 },
++                .{ .b = form == .lanes },                                          .{ .i = c[0] },
++                .{ .i = c[1] },
++            });
++        }
+     }
+ 
+     /// A projection into a whole contiguous buffer.
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 9edb96dd..6d89d88e 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -37,6 +37,7 @@ pub const Functions = struct {
+     pfd_dequant: [pfd.k2s.len][2]?cuda.Function,
+     /// Native sm_121 FP8 Tensor Core (QMMA.16832) pfdense for K2=10,12 mul1; null in older fatbins
+     pfd_quant_e4m3: ?cuda.Function = null,
++    pfd_rot_quant_e4m3: ?cuda.Function = null,
+     pfd_fp8: [2][2]?cuda.Function = .{ .{ null, null }, .{ null, null } }, // [0=K2 10, 1=K2 12][lanes]
+     gate_copy: cuda.Function,
+     paced: cuda.Function,
+@@ -113,6 +114,7 @@ pub const Functions = struct {
+             f.pfd_dequant[ki][li] = if (lanes and k2 == 16) null else try pf[ki].function(pfd.dequantSymbol(k2, lanes));
+         };
+         f.pfd_quant_e4m3 = pf[1].function("tf_exl3_pfd_quant_e4m3") catch null;
++        f.pfd_rot_quant_e4m3 = pf[1].function("tf_exl3_pfd_rot_quant_e4m3") catch null;
+         inline for (.{ .{ 0, 1, "tf_exl3_pfd_fp8_k10", "tf_exl3_pfd_fp8_lanes_k10", 43008 }, .{ 1, 2, "tf_exl3_pfd_fp8_k12", "tf_exl3_pfd_fp8_lanes_k12", 45056 } }) |entry| {
+             const idx = entry[0];
+             const mod_i = entry[1];
+@@ -420,6 +422,42 @@ pub const Ops = struct {
+         }
+     };
+ 
++    /// Fused rot_in + quant_e4m3 + FP8 pfdense GEMM (returns true if executed on FP8 fast path, false if caller should fall back to rot_in + pfdGemm).
++    pub fn pfdGemmRotFp8(o: Ops, a: pfd.Args, x_ptr: u64, x_dtype: c_int, suh_ptr: u64, k2: u32, lanes: bool, cfg: usize, words: usize) !bool {
++        try pfd.check(a, k2, lanes, cfg, words);
++        const M: usize = @intCast(a.M);
++        const K: usize = @intCast(a.K);
++        const N: usize = @intCast(a.N);
++        if (pfd_fp8_scratch.enabled() and (k2 == 10 or k2 == 12) and M >= 128 and (K & 127) == 0 and K <= 16384 and (N & 127) == 0) {
++            const fp8_idx: usize = if (k2 == 10) 0 else 1;
++            if (o.f.pfd_rot_quant_e4m3) |rqfn| if (o.f.pfd_fp8[fp8_idx][@intFromBool(lanes)]) |ffn| {
++                const x8_bytes = (M * K + 255) & ~@as(usize, 255);
++                const xsc_bytes = M * @sizeOf(f32);
++                const base = try pfd_fp8_scratch.ensure(o.s.d, x8_bytes + xsc_bytes);
++                const x8_ptr = base;
++                const xsc_ptr = base + x8_bytes;
++                var qargs: cuda.Args = .{};
++                qargs.add(x_ptr);
++                qargs.add(x_dtype);
++                qargs.add(suh_ptr);
++                qargs.add(x8_ptr);
++                qargs.add(xsc_ptr);
++                qargs.add(a.M);
++                qargs.add(a.K);
++                try o.go(rqfn, .{ M, 1, 1 }, 256, @intCast(K * 2), null, &qargs);
++                var a8 = a;
++                a8.xh = x8_ptr;
++                var fargs: cuda.Args = .{};
++                fargs.add(a8);
++                fargs.add(xsc_ptr);
++                const smem_b: u32 = if (k2 == 10) 43008 else 45056;
++                try o.go(ffn, .{ ((M + 127) / 128) * (N >> 7), 1, 1 }, 256, smem_b, null, &fargs);
++                return true;
++            };
++        }
++        return false;
++    }
++
+     /// pfdense.cpp gemm: out [M, N] = xh [M, K] (rotated, fp16) through the trellis decoded in the kernel.
+     pub fn pfdGemm(o: Ops, a: pfd.Args, k2: u32, lanes: bool, cfg: usize, words: usize) !void {
+         try pfd.check(a, k2, lanes, cfg, words);
+diff --git a/zig/src/families/deepseek_v41/kernels_replay.zig b/zig/src/families/deepseek_v41/kernels_replay.zig
+index e2bab526..8eefc2cb 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay.zig
+@@ -202,7 +202,7 @@ pub fn call(k: *const Kernels, s: cuda.Stream, ext: []const u8, func: []const u8
+     if (is(ext, "tf_dsv41_mhc_cuda_v1") and is(func, "coef")) return mhcCoef(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_mhc_pf_v1") and is(func, "run")) return mhcPfRun(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_router_gemv_v2") and is(func, "route")) return route(k.others(s), args, kwargs);
+-    if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), func, args, kwargs);
++    if (is(ext, "tf_dsv41_pfdense_v1")) return pfdenseExt(k.others(s), k.linears(s), func, args, kwargs);
+     if (is(ext, "tf_dsv41_l2pace_v1") and is(func, "paced")) return paced(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_l2pf_v1") and is(func, "segments")) return segments(k.others(s), args, kwargs);
+     if (is(ext, "tf_dsv41_plain_bf16") and (is(func, "gemm") or is(func, "gemm_f32"))) {
+diff --git a/zig/src/families/deepseek_v41/kernels_replay_ops.zig b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+index 04537bb6..ac52c28e 100644
+--- a/zig/src/families/deepseek_v41/kernels_replay_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_replay_ops.zig
+@@ -264,9 +264,9 @@ pub fn route(o: ops.Ops, args: []const Arg, kwargs: []const Kw) !bool {
+ }
+ 
+ // tf_dsv41_pfdense_v1 (pfdense.cpp)
+-pub fn pfdenseExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
++pub fn pfdenseExt(o: ops.Ops, linears: @import("cuda").qlinear.block.dense.Ops, func: []const u8, args: []const Arg, kwargs: []const Kw) !bool {
+     if (is(func, "gemm")) {
+-        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "stride_k", "stride_nb", "svh", "bias", "out", "K2", "lanes", "cfg", "group" } };
++        const c: Call = .{ .args = args, .kwargs = kwargs, .names = &.{ "xh", "T", "stride_k", "stride_nb", "svh", "bias", "out", "K2", "lanes", "cfg", "group", "rot_x", "rot_suh" } };
+         const xh = try c.tensor(0);
+         const T = try c.tensor(1);
+         const out = try c.tensor(6);
+@@ -277,7 +277,18 @@ pub fn pfdenseExt(o: ops.Ops, func: []const u8, args: []const Arg, kwargs: []con
+             else => return error.WrongArgument,
+         };
+         const a: ops.pfd.Args = .{ .xh = xh.ptr, .T = T.ptr, .stride_k = try c.int(2), .stride_nb = try c.int(3), .svh = try c.ptr(4), .bias = try c.ptrOrNull(5), .out = out.ptr, .o_stride = out.stride[0], .M = @intCast(try dim(xh, 0)), .K = @intCast(try dim(xh, 1)), .N = @intCast(try dim(out, 1)), .group = @intCast(try c.int(10)), .out_type = @backingInt(ot) };
+-        try o.pfdGemm(a, try c.u(7), try c.boolean(8, false), try c.usz(9), @intCast(numel(T)));
++        const k2 = try c.u(7);
++        const lanes = try c.boolean(8, false);
++        const cfg = try c.usz(9);
++        const words: usize = @intCast(numel(T));
++        if (try c.opt(11)) |_| {
++            const rx = try c.tensor(11);
++            const rsuh = try c.ptr(12);
++            const rdt = try replay.ioType(rx.dtype);
++            if (try o.pfdGemmRotFp8(a, rx.ptr, @backingInt(rdt), rsuh, k2, lanes, cfg, words)) return true;
++            try linears.rotIn(rx.ptr, rdt, rsuh, xh.ptr, @intCast(a.M), @intCast(a.K));
++        }
++        try o.pfdGemm(a, k2, lanes, cfg, words);
+         return true;
+     }
+     if (is(func, "dequant")) {

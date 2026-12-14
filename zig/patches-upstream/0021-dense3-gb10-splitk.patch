@@ -1,0 +1,60 @@
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 4571f21c..d0840074 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -332,6 +332,15 @@ pub const Emitter = struct {
+         return e.fusedNorm(tag, ps, null);
+     }
+ 
++    var dense_gb10_cached: ?bool = null;
++
++    fn denseGb10Enabled() bool {
++        if (dense_gb10_cached) |v| return v;
++        const v = @import("sys").environment.read(bool, "TF_DSV41_DENSE_GB10", true) catch true;
++        dense_gb10_cached = v;
++        return v;
++    }
++
+     pub fn fusedNorm(e: *Emitter, tag: []const u8, ps: []const Proj, norm: ?Norm) !void {
+         if (e.o.format == .release_fp8) {
+             if (norm != null) return error.ReleaseRefusesR1; // RMS_FOLD is part of r1, which the release path refuses
+@@ -339,9 +348,25 @@ pub const Emitter = struct {
+         }
+         const m: usize = @intCast(e.n);
+         const segs = try e.a.alloc(dense.Seg, ps.len);
++        var total_nb: usize = 0;
++        var all_k10 = denseGb10Enabled() and m <= 64;
++        for (ps) |p| {
++            total_nb += p.n / 128;
++            if ((try e.w.k2(p.w)) != 10) all_k10 = false;
++        }
+         for (ps, segs, 0..) |p, *s, i| {
+-            const pl = dense.plan(p.k, p.n);
+-            s.* = .{ .k = p.k, .n = p.n, .k2 = try e.w.k2(p.w), .sk = pl[0], .wk = pl[1], .out = i, .col = p.col };
++            const k2 = try e.w.k2(p.w);
++            var pl = dense.plan(p.k, p.n);
++            if (all_k10 and total_nb >= 10) {
++                const kt = p.k / 16;
++                var sk: usize = 1;
++                while (total_nb * sk < 28 and sk < 8) sk *= 2;
++                if (kt % (sk * 8) == 0) {
++                    const pw = kt / (sk * 8);
++                    if (pw >= 8 and pw % 2 == 0) pl = .{ sk, 8 };
++                }
++            }
++            s.* = .{ .k = p.k, .n = p.n, .k2 = k2, .sk = pl[0], .wk = pl[1], .out = i, .col = p.col };
+         }
+         const lay = try dense.layout(segs, m);
+         const xs = try e.a.alloc(Arg, ps.len);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 742bb2d4..c990d454 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -14,6 +14,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_SWA_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_ATTN_SPLIT_P2", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_DENSE_GB10", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_DRAFT_CHAIN_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MARGIN_CAL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

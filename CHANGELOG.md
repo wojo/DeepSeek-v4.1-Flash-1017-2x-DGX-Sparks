@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- `zig/patches-upstream/0074` + `tools/vision/` (`VISION=1`, `VISION_MAX_IMAGES=50`, `VISION_MAX_ROWS=40000`, `POOL_TOKENS=2097152`):
+  adds full vision (up to **50 images/request**) and **video (`video_url`)** support to CUDA `dsv41-serve`. Four zero-spill CUDA
+  kernels (`dsv41_vision_fill`, `dsv41_image_keep`, `dsv41_image_split`, `dsv41_image_merge`) wire TensorFold's `forward_hooks.Vision`
+  (Engram keep + `bias_vl` MoE routing + rank-0 embedding injection), bridged to a rank-0 GPU sidecar (`dsv41-vision`, DeepSeek's
+  reference `vision.py` + `image_processor.py` + PyAV `video_frames.py`). Verified single-image OCR (`0.45s`), 50-image batch
+  (`7.62s`, 9,778 tok), 51-image HTTP 400 refusal, MP4 `video_url` (`1.98s`), and post-vision text with `5.4 GiB` free on both Sparks.
+  Default `SERVED_NAME` updated to `DeepSeek-V4.1-Flash-1214`.
+- `zig/patches-upstream/0070` (`MARKOV_FP8=1`, default on): rank-local FP8 E4M3+UE8M0 `dspark.markov.w2` packing and scoring
+  (`dsv41_ds_markov_pack_fp8`, `dsv41_ds_markov_scores_full_fp8`, 0 register spills on `sm_121a`, `+15.8 MiB/rank`). Halves `W2`
+  read traffic (`33.1 → 16.56 MB/rank`), cutting calibrated draft latency (`W3 S=1: 4.08 → 3.55 ms`, `W5 S=1: 4.29 → 3.95 ms`).
+- `zig/patches-upstream/0071` & `0072` (`COPY_DRAFTER=1`, `COPY_FIRST=1`, `PREDICTION=1`, `PREDICTION_MAX=65536`, default on):
+  wires `copy_first` to skip the DSpark pass on priced copy hits and adds OpenAI `"prediction"` field support (string or text-part
+  array, 4 MiB / 65,536-token cap, sentinel-separated before prompt). Verified `95.0 → 196.4 tok/s` (`2.07×`, 0 diffs) on exact
+  external predictions and 0 diffs across multi-part, partial, wrong, and malformed predictions.
+- `zig/patches-upstream/0073` (always on): DeepSeek-V4.1-Flash-1214 `tokenize_prompt` control-token boundaries — keeps the 8
+  grounding markers (`<｜ref｜>`, `<｜box｜>`, `<｜point｜>`, `<｜polygon｜>` and closing tags) unmasked in assistant content,
+  reasoning, and tool parameter keys/values while keeping all user/system/tool control-token spellings masked as ordinary BPE text.
+  Verified exact token-count parity (`85 / 85 / 30 / 29`) against `DeepSeek-V4.1-Flash-1214/encoding/encoding.py` on both
+  `/v1/chat/completions` and `/v1/messages/count_tokens`, plus `anthropiccheck.py` passing.
 - `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with

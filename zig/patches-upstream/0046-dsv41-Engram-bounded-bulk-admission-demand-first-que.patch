@@ -1,0 +1,194 @@
+From a28976827dc61d438ac43939aeaad0c2b81ca205 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 02:09:27 +0200
+Subject: [PATCH 46/50] dsv41: Engram bounded bulk admission, demand-first
+ queue, and coalesced async warm
+
+---
+ zig/src/families/deepseek_v41/engram_gate.zig | 75 +++++++++++++++----
+ zig/src/families/deepseek_v41/engram_io.zig   | 13 ++++
+ .../deepseek_v41/engram_rows_linux.zig        |  5 +-
+ 3 files changed, 76 insertions(+), 17 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/engram_gate.zig b/zig/src/families/deepseek_v41/engram_gate.zig
+index bb830f10..bb1633e7 100644
+--- a/zig/src/families/deepseek_v41/engram_gate.zig
++++ b/zig/src/families/deepseek_v41/engram_gate.zig
+@@ -229,6 +229,18 @@ pub const Gate = struct {
+     fn push(g: *Gate, j: *Job) void {
+         _ = std.c.pthread_mutex_lock(&g.mu);
+         defer _ = std.c.pthread_mutex_unlock(&g.mu);
++        // Supersede older queued speculative warm jobs so stale read-ahead never piles up ahead of demand.
++        if (j.seq == 0) {
++            var i: usize = 0;
++            while (i < g.jobs.items.len) {
++                if (g.jobs.items[i].seq == 0) {
++                    const old = g.jobs.orderedRemove(i);
++                    old.free(g.a);
++                } else {
++                    i += 1;
++                }
++            }
++        }
+         g.jobs.append(g.a, j) catch {
+             j.failed = error.OutOfMemory;
+             j.finished = true;
+@@ -330,7 +342,15 @@ pub const Gate = struct {
+                 _ = std.c.pthread_mutex_unlock(&g.mu);
+                 return;
+             }
+-            const j = g.jobs.orderedRemove(0);
++            // Demand-first selection: oldest demand job (seq > 0) always runs ahead of speculative warm jobs.
++            var pick: usize = 0;
++            for (g.jobs.items, 0..) |q, qi| {
++                if (q.seq != 0) {
++                    pick = qi;
++                    break;
++                }
++            }
++            const j = g.jobs.orderedRemove(pick);
+             _ = std.c.pthread_mutex_unlock(&g.mu);
+             g.run(j) catch |e| {
+                 j.failed = e;
+@@ -351,30 +371,49 @@ pub const Gate = struct {
+         _ = std.c.pthread_mutex_lock(&g.lock);
+         defer _ = std.c.pthread_mutex_unlock(&g.lock);
+         var at: [2]usize = .{ 0, 0 };
++        const n_heads: usize = g.host.headShard(g.rank, g.world)[1];
++        const L_all = g.host.layer_ids.len;
++        const C_all = g.host.cols();
++        const total_idx = @as(usize, j.n) * n_heads;
++        if (total_idx == 0) return;
++        const all_layer_idx = try g.a.alloc(i64, L_all * total_idx);
++        defer g.a.free(all_layer_idx);
++        var row_off: usize = 0;
++        for (0..j.items()) |i| {
++            const it = j.item(i, &at);
++            if (it.ids.len == 0) continue;
++            const hashes = try g.a.alloc(i64, it.ids.len * L_all * C_all);
++            defer g.a.free(hashes);
++            var outs: [eh.max_layers][]i64 = undefined;
++            for (0..L_all) |li| {
++                outs[li] = all_layer_idx[li * total_idx + row_off * n_heads ..][0 .. it.ids.len * n_heads];
++            }
++            try g.host.shardIndexAll(it.ids, it.tail, g.rank, g.world, hashes, outs[0..L_all]);
++            row_off += it.ids.len;
++        }
+         if (j.seq == 0) {
+-            for (0..j.items()) |i| {
+-                const it = j.item(i, &at);
+-                g.host.prefetch(g.a, g.src, it.ids, it.tail, g.rank, g.world);
++            // Async io_uring issue() is non-blocking (~15 us): submit ONE coalesced batch per layer
++            // across all streams so both L1 and L14 NVMe reads are in flight in parallel.
++            for (g.layers) |L| {
++                const li = std.mem.indexOfScalar(u32, g.host.layer_ids, L) orelse continue;
++                g.src.vtable.issue(g.src.ptr, li, all_layer_idx[li * total_idx ..][0..total_idx]) catch |e| if (!quiet) log.warn("engram: warm layer {d} failed ({t})", .{ L, e });
+             }
+             return;
+         }
+-        // Issue and publish one Engram layer at a time so later layers never contend with layer 0's NVMe queue.
++        // Demand round: ONE combined urgent rows() call per Engram layer in forward order, then publish immediately.
+         for (g.layers, 0..) |L, k| {
+-            if (j.items() > 1) {
++            const out = g.stagingOf(j.seq, k);
++            if (std.mem.indexOfScalar(u32, g.host.layer_ids, L)) |li| {
++                try g.src.vtable.rows(g.src.ptr, li, all_layer_idx[li * total_idx ..][0..total_idx], g.dim, out[0 .. @as(usize, j.n) * g.cols]);
++            } else {
++                var row: usize = 0;
+                 at = .{ 0, 0 };
+                 for (0..j.items()) |i| {
+                     const it = j.item(i, &at);
+-                    g.host.prefetchLayer(g.a, g.src, it.ids, it.tail, L, g.rank, g.world);
++                    try g.host.windowRows(g.a, g.src, it.ids, it.tail, L, g.rank, g.world, g.dim, out[row * g.cols ..][0 .. it.ids.len * g.cols]);
++                    row += it.ids.len;
+                 }
+             }
+-            const out = g.stagingOf(j.seq, k);
+-            var row: usize = 0;
+-            at = .{ 0, 0 };
+-            for (0..j.items()) |i| {
+-                const it = j.item(i, &at);
+-                try g.host.windowRows(g.a, g.src, it.ids, it.tail, L, g.rank, g.world, g.dim, out[row * g.cols ..][0 .. it.ids.len * g.cols]);
+-                row += it.ids.len;
+-            }
+             for (j.n..j.fill) |t| @memcpy(out[t * g.cols ..][0..g.cols], out[(j.n - 1) * g.cols ..][0..g.cols]);
+             g.publish(j, k);
+         }
+@@ -449,7 +488,11 @@ fn fixtureHost(a: std.mem.Allocator, ids_buf: []u32) !struct { h: eh.Host, bytes
+     const head = 24 + 4 * L + 8 * L * M;
+     const bytes = try a.alignedAlloc(u8, .@"4", head + 4 * @as(usize, V));
+     @memcpy(bytes[0..head], fx[0..head]);
+-    @memset(bytes[head..], 0); // every token maps to 0: the hashes still differ by position and layer
++    // Non-constant token map so cross-stream n-gram contamination is immediately caught by equality tests.
++    for (0..V) |tid| {
++        const mapped: u32 = @intCast((tid * 131 + 17) % 99091);
++        std.mem.writeInt(u32, bytes[head + 4 * tid ..][0..4], mapped, .little);
++    }
+     return .{ .h = try eh.Host.loadLegacyFixture(bytes, 8, 2, 16_000_000, ids_buf), .bytes = bytes };
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/engram_io.zig b/zig/src/families/deepseek_v41/engram_io.zig
+index a1703877..502cc742 100644
+--- a/zig/src/families/deepseek_v41/engram_io.zig
++++ b/zig/src/families/deepseek_v41/engram_io.zig
+@@ -63,6 +63,9 @@ pub const Table = struct {
+     tail: u32 = none,
+     /// keys removed since the map was last rehashed: each left a tombstone that a missing key's probe walks past
+     dead: u32 = 0,
++    rehashes: u64 = 0,
++    rehash_ns: u64 = 0,
++    rehash_max_ns: u64 = 0,
+ 
+     pub fn unlink(t: *Table, s: u32) void {
+         if (t.prev[s] != none) t.next[t.prev[s]] = t.next[s] else t.head = t.next[s];
+@@ -94,7 +97,12 @@ pub const Table = struct {
+         if (!t.map.remove(x)) return;
+         t.dead += 1;
+         if (@as(u64, t.dead) * 10 < t.map.capacity()) return;
++        const t0 = nowNs();
+         t.map.rehash(std.hash_map.AutoContext(u64){});
++        const dt = nowNs() - t0;
++        t.rehashes += 1;
++        t.rehash_ns += dt;
++        if (dt > t.rehash_max_ns) t.rehash_max_ns = dt;
+         t.dead = 0;
+     }
+ };
+@@ -290,6 +298,11 @@ pub fn tableStorage(gpa: std.mem.Allocator, fd: linux.fd_t, direct: bool, h: Hea
+ }
+ 
+ pub fn closeTable(r: *Rows, t: *Table) void {
++    if (t.rehashes > 0) {
++        std.log.scoped(.dsv41).info("engram: layer {d} map rehashes={d}, total={d:.2} ms, max={d:.2} ms", .{
++            t.h.layer, t.rehashes, @as(f64, @floatFromInt(t.rehash_ns)) / 1e6, @as(f64, @floatFromInt(t.rehash_max_ns)) / 1e6,
++        });
++    }
+     _ = linux.close(t.fd);
+     t.map.deinit(r.gpa);
+     r.gpa.free(t.recs);
+diff --git a/zig/src/families/deepseek_v41/engram_rows_linux.zig b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+index 7efcdc06..dc0d9f44 100644
+--- a/zig/src/families/deepseek_v41/engram_rows_linux.zig
++++ b/zig/src/families/deepseek_v41/engram_rows_linux.zig
+@@ -68,6 +68,7 @@ pub const Rows = struct {
+             t.* = try openTable(gpa, path, cap);
+             made += 1;
+             if (t.h.layer != l) return error.BadEngramShard;
++            if (!quiet) std.log.scoped(.dsv41).info("engram: layer {d} shard r{d}/{d} opened (cap={d}, O_DIRECT={})", .{ l, rank, world, cap, t.direct });
+         }
+         r.reap_batch = try reapBatchEnv();
+         // TF_DSV41_ENGRAM_URING=0: the reader threads even where io_uring works (a container that allows it, A/B)
+@@ -194,7 +195,9 @@ pub const Rows = struct {
+         for (r.batches.items) |*b| {
+             if (!b.in_use or b.left > 0) continue;
+             const t = &r.tables[b.table];
+-            const keep = !b.failed and b.rows.len <= r.cap / 4;
++            // Cap bulk read-through admission so larger decode LRU caches (e.g. 512K) are not flushed by prefill batches.
++            const bulk_limit = @min(r.cap / 4, 16384);
++            const keep = !b.failed and b.rows.len <= bulk_limit;
+             // a settle on another table never drops it: segments read layer 1 then 14, so the next 14 batch sees both
+             if (!keep and !b.failed and !b.read and (b.unread < 1 or li != b.table)) {
+                 if (li == b.table) b.unread += 1;
+-- 
+2.43.0
+

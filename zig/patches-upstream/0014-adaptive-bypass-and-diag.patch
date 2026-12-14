@@ -1,0 +1,210 @@
+diff --git a/zig/src/families/deepseek_v41/draft/calib_env.zig b/zig/src/families/deepseek_v41/draft/calib_env.zig
+index ecaa9a1d..1e964e0e 100644
+--- a/zig/src/families/deepseek_v41/draft/calib_env.zig
++++ b/zig/src/families/deepseek_v41/draft/calib_env.zig
+@@ -223,7 +223,9 @@ pub fn depthSettings(get: *const fn ([*:0]const u8) ?[]const u8) !depth.Settings
+     if (try @import("sys").environment.value(?u64, "TF_DSV41_GRAPH_ROWS_MAX", get("TF_DSV41_GRAPH_ROWS_MAX"), null)) |v|
+         s.max_rows = @max(1, @min(v, costs_mod.max_rows));
+     s.plain_streams = try @import("sys").environment.value(usize, "TF_DSV41_DRAFT_PLAIN_STREAMS", get("TF_DSV41_DRAFT_PLAIN_STREAMS"), s.plain_streams);
++    s.adapt_bypass_streams = try @import("sys").environment.value(usize, "TF_DSV41_ADAPT_BYPASS", get("TF_DSV41_ADAPT_BYPASS"), s.adapt_bypass_streams);
+     s.sampled_cal = try @import("sys").environment.value(bool, "TF_DSV41_SAMPLED_CAL", get("TF_DSV41_SAMPLED_CAL"), s.sampled_cal);
++    s.diag = try @import("sys").environment.value(bool, "TF_DSV41_DIAG", get("TF_DSV41_DIAG"), s.diag);
+     return s;
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index de6b676d..2f71489c 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -23,7 +23,9 @@ pub const Settings = struct {
+     code_accept: bool = false, // TF_DSV41_CODE_ACCEPT: expand high-acceptance short-context chains
+     context_bucket: u64 = 2048, // TF_DSV41_GRAPH_BUCKET; short contexts only use its linear buckets
+     plain_streams: usize = 0, // TF_DSV41_DRAFT_PLAIN_STREAMS: a round with this many active streams or more decodes plain; 0 = off
++    adapt_bypass_streams: usize = 0, // TF_DSV41_ADAPT_BYPASS: min active streams for hysteresis-gated adaptive bypass (0 = off)
+     sampled_cal: bool = false, // TF_DSV41_SAMPLED_CAL: separate greedy (T=0) and sampled (T>0) calibration
++    diag: bool = false, // TF_DSV41_DIAG: compact row-bucket & margin calibration summary logs
+ };
+ 
+ /// [E(0) .. E(len)]: tokens a round verifying k drafts commits on average, into `out` (len + 1).
+@@ -123,6 +125,17 @@ pub const Depth = struct {
+     expanded_rounds: u64 = 0,
+     expanded_rows: u64 = 0,
+     forward_rows: u64 = 16, // Lanes.model supplies the real forward cap, not the allocator's graph limit
++    // Adaptive whole-round pre-draft bypass state (rank 0 deterministic, updated in close()).
++    bypass_on: bool = false,
++    bypass_low_streak: u32 = 0,
++    bypass_rounds: u32 = 0,
++    bypass_probe_left: u32 = 0,
++    bypass_probe_tokens: f64 = 0.0,
++    bypass_probe_ms: f64 = 0.0,
++    bypass_total_rounds: u64 = 0,
++    // Compact diagnostic histogram of real total rows per round (1..16+).
++    diag_rows: [17]u64 = @splat(0),
++    diag_rounds: u64 = 0,
+ 
+     const costs_rows = 64;
+ 
+@@ -220,6 +233,18 @@ pub const Depth = struct {
+         return k;
+     }
+ 
++    /// Whether adaptive whole-round pre-draft bypass is active for a round of `active_streams` streams.
++    pub fn shouldBypass(d: *const Depth, active_streams: usize) bool {
++        if (d.set.adapt_bypass_streams == 0 or active_streams < d.set.adapt_bypass_streams) return false;
++        return d.bypass_on;
++    }
++
++    /// Modelled bare-target rate (tokens/ms) for `n` active streams running 1 row each without DSpark.
++    fn bareRate(d: *const Depth, n: usize) f64 {
++        const ms = d.roundMs(@intCast(n), @intCast(n), false);
++        return @as(f64, @floatFromInt(n)) / @max(ms, 1e-6);
++    }
++
+     /// Modelled ms of a round: its window of `rows` total rows, each further window's overhead, the pass.
+     pub fn roundMs(d: *const Depth, rows: u64, windows: u64, drafted: bool) f64 {
+         return d.costs.rowsMs(@intCast(rows)) + d.costs.slot * @as(f64, @floatFromInt(windows -| 1)) +
+@@ -238,10 +263,79 @@ pub const Depth = struct {
+             drafted = drafted or a.drafted;
+         }
+         const n = d.acc.items.len;
+-        d.agg[@min(n, costs_rows)].push(.{ .tokens = tokens, .ms = d.roundMs(rows, n, drafted) });
++        const round_ms = d.roundMs(rows, n, drafted);
++        if (drafted or d.set.adapt_bypass_streams == 0) {
++            d.agg[@min(n, costs_rows)].push(.{ .tokens = tokens, .ms = round_ms });
++        }
++        if (d.set.diag) {
++            d.diag_rounds += 1;
++            d.diag_rows[@min(rows, 16)] += 1;
++            if (d.diag_rounds % 250 == 0) d.logDiag();
++        }
++        if (d.set.adapt_bypass_streams > 0 and n >= d.set.adapt_bypass_streams) {
++            const bare_r = d.bareRate(n);
++            if (d.bypass_on) {
++                d.bypass_rounds += 1;
++                d.bypass_total_rounds += 1;
++                if (d.bypass_rounds >= 24) {
++                    d.bypass_on = false;
++                    d.bypass_rounds = 0;
++                    d.bypass_probe_left = 4;
++                    d.bypass_probe_tokens = 0.0;
++                    d.bypass_probe_ms = 0.0;
++                    d.bypass_low_streak = 0;
++                }
++            } else if (drafted) {
++                const ring = d.agg[@min(n, costs_rows)];
++                if (d.bypass_probe_left > 0) {
++                    d.bypass_probe_tokens += tokens;
++                    d.bypass_probe_ms += round_ms;
++                    d.bypass_probe_left -= 1;
++                    if (d.bypass_probe_left == 0 and d.bypass_probe_ms > 0.0) {
++                        if (d.bypass_probe_tokens / d.bypass_probe_ms < bare_r * 1.01) {
++                            d.bypass_on = true;
++                            d.bypass_rounds = 0;
++                        }
++                    }
++                } else if (ring.len >= 6) {
++                    const s = ring.sums();
++                    if (s.tokens / s.ms < bare_r * 0.99) {
++                        d.bypass_low_streak += 1;
++                        if (d.bypass_low_streak >= 2) {
++                            d.bypass_on = true;
++                            d.bypass_rounds = 0;
++                            d.bypass_low_streak = 0;
++                        }
++                    } else {
++                        d.bypass_low_streak = 0;
++                    }
++                }
++            }
++        } else if (d.set.adapt_bypass_streams > 0 and n < d.set.adapt_bypass_streams) {
++            d.bypass_on = false;
++            d.bypass_low_streak = 0;
++            d.bypass_probe_left = 0;
++            d.bypass_probe_tokens = 0.0;
++            d.bypass_probe_ms = 0.0;
++        }
+         d.acc.clearRetainingCapacity();
+     }
+ 
++    pub fn logDiag(d: *const Depth) void {
++        const sc = d.calForConst(true);
++        std.log.scoped(.dsv41).info(
++            "dsv41 diag ({d} rnds, bypass={d}): rows[1..12]=[{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}] 13+={d} | mfac=[{d:.2},{d:.2},{d:.2},{d:.2}]",
++            .{
++                d.diag_rounds, d.bypass_total_rounds,
++                d.diag_rows[1], d.diag_rows[2], d.diag_rows[3], d.diag_rows[4],
++                d.diag_rows[5], d.diag_rows[6], d.diag_rows[7], d.diag_rows[8],
++                d.diag_rows[9], d.diag_rows[10], d.diag_rows[11], d.diag_rows[12],
++                d.diag_rows[13] + d.diag_rows[14] + d.diag_rows[15] + d.diag_rows[16],
++                sc.marginFactor(0.1), sc.marginFactor(0.8), sc.marginFactor(1.8), sc.marginFactor(3.0),
++            },
++        );
++    }
++
+     /// The aggregate rate of a round of `windows` windows, else two tokens a drafting window.
+     pub fn jointRate(d: *const Depth, windows: usize) f64 {
+         const r = d.agg[@min(windows, costs_rows)];
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index ad2522fb..c20e53a4 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -397,9 +397,10 @@ pub const Lanes = struct {
+         }
+     }
+ 
+-    /// The plain switch fired: every drafted window of the round was cut to the pending row alone.
++    /// The plain switch (static or adaptive bypass) fired: every drafted window of the round was cut to the pending row alone.
+     fn plainRound(x: *Lanes, windows: []const be.Window) bool {
+-        return x.opts.depth.plain_streams > 0 and windows.len >= x.opts.depth.plain_streams;
++        if (x.opts.depth.plain_streams > 0 and windows.len >= x.opts.depth.plain_streams) return true;
++        return x.policy.depth.shouldBypass(windows.len);
+     }
+ 
+     /// A DSpark round: the window verifies the pass's drafts only (a prefix of the held chain counts too).
+@@ -458,15 +459,17 @@ pub const Lanes = struct {
+         }
+     }
+ 
+-    /// The plain switch: plain_streams or more streams decoding (past their prompts), so the round's windows are plain.
++    /// The plain switch (static or adaptive bypass): streams decoding (past their prompts), so the round's windows are plain.
+     fn wideRound(x: *const Lanes) bool {
+         const at = x.opts.depth.plain_streams;
+-        if (at == 0) return false;
++        const ad = x.opts.depth.adapt_bypass_streams;
++        if (at == 0 and ad == 0) return false;
+         var n: usize = 0;
+         for (x.by_slot) |o| if (o) |st| {
+             n += @intFromBool(st.len > 0);
+         };
+-        return n >= at;
++        if (at > 0 and n >= at) return true;
++        return x.policy.depth.shouldBypass(n);
+     }
+ 
+     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
+diff --git a/zig/src/families/deepseek_v41/draft/policy.zig b/zig/src/families/deepseek_v41/draft/policy.zig
+index a3d2c7cc..c5cabde6 100644
+--- a/zig/src/families/deepseek_v41/draft/policy.zig
++++ b/zig/src/families/deepseek_v41/draft/policy.zig
+@@ -92,7 +92,7 @@ pub const Policy = struct {
+             try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .margin = margin, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
+             try at.append(arena, i);
+         }
+-        if (p.depth.set.plain_streams > 0 and windows.len >= p.depth.set.plain_streams) {
++        if ((p.depth.set.plain_streams > 0 and windows.len >= p.depth.set.plain_streams) or p.depth.shouldBypass(windows.len)) {
+             for (at.items) |i| out[i] = .{ .count = 0 };
+             return;
+         }
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index c76c6f6d..85d5fed6 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -16,6 +16,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_DRAFT_ATTN_SPLIT_ROWS", .scope = .dsv41, .kind = .u32, .min = 1, .max = 16, .forms = "a whole row count from 1 to 16" },
+     .{ .name = "TF_DSV41_DRAFT_CHAIN_CUDA", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MARGIN_CAL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
++    .{ .name = "TF_DSV41_ADAPT_BYPASS", .scope = .dsv41, .kind = .u32, .min = 0, .max = 16, .forms = "0 (off) or min active streams (2..16) for adaptive pre-draft bypass" },
++    .{ .name = "TF_DSV41_DIAG", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_OWN_PREFILL", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_DRAFTS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_GRAPHS", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },

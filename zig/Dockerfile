@@ -1,29 +1,23 @@
-# The engine image (both ranks): TensorFold's native (Zig) engine with the DeepSeek-V4.1-Flash family of BertholomusAI's
-# fork, branch deepseek-v41-zig (TF_REPO at TF_REF), plus zig/patches/*.patch if there are any (git apply in the
-# checkout's root, filename order). The inputs checkout below gets zig/patches-inputs/*.patch the same way (the
-# mixed-pack rank-cache planner). It builds on NVIDIA's PyTorch container, which every Spark already holds: its CUDA
-# toolchain compiles the sm_121 fatbins, its NCCL 2.30.7, cuBLAS and libibverbs are what the engine loads at run time,
-# its PyTorch makes the kit's RoPE tables, and its Python with Pillow decodes the picture formats other than PNG (the
-# engine starts a python3 child for them). No GPU is needed to build.
-#
-# The two-node branch writes a rank's weight file and Engram's token map only from its Python engine on a first start.
-# So a second checkout, the fork's branch deepseek-v41-zig-tp4 at INPUTS_REF, is built only for what it adds, and only
-# that is kept: tf-dsv41-rank-cache (the weight file from the checkpoint alone, no GPU, no Python; the same file format,
-# which both engines read) and the standalone make_token_map.py and make_rope.py.
-# Built by scripts/prepare.sh, never by hand: it passes the build arguments and a build context of this file and
-# zig/patches only.
+# Upstream TensorFold (https://github.com/ashhart/TensorFold) native Zig CUDA engine for DeepSeek-V4.1-Flash-1017
+# (mul1 EXL3, TP=2 on DGX Spark sm_121):
+#   - tensorfold-dsv41 (rank 0 HTTP server)
+#   - tf-dsv41         (rank 1 follower + CLI tools)
+#   - tf-dsv41-token-map, tf-dsv41-assets, tf-dsv41-engram-pack (asset & Engram generators)
+#   - libtfgrammar.so  (xgrammar v0.2.8 for structured output & required tool calls)
+#   - tp_mailbox.fatbin (RoCE/TP mailbox kernel for sm_121)
+# Built on NVIDIA's PyTorch container, which already ships CUDA 13, nvcc, NCCL, cuBLAS, libibverbs, PyTorch and Triton
+# (also used to compile the Triton AOT cubins and RoPE tables during scripts/prepare.sh).
 ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.07-py3
 FROM ${BASE_IMAGE}
-# Optional ABLIT preparation uses the image's PyTorch and safetensors on CPU.
-RUN python3 -m pip install --no-cache-dir safetensors
-ARG ZIG_VERSION
-ARG ZIG_SHA256
-# The compiler from the first of ZIG_MIRRORS (community mirrors: <base>/zig-aarch64-linux-<version>.tar.xz) that answers
-# with the pinned sha256, then ziglang.org itself as the last resort (the Zig project asks downloads to prefer mirrors, and
-# ziglang.org stalled a build on the pair). Each source gets bounded tries (connect 20 s, 300 s a try, 3 retries, at
-# most 600 s of retrying); a source that fails or serves other bytes is skipped. An empty ZIG_MIRRORS (scripts/config.sh
-# passes what you set, empty included) means ziglang.org only. ZIG_MIRRORS is not part of the image hash: the bytes
-# are pinned.
+
+# Build tools + RDMA providers + ffmpeg/PyAV (for vision sidecar video frame extraction)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      cmake make libibverbs1 ibverbs-providers rdma-core ffmpeg \
+    && pip install --no-cache-dir av \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG ZIG_VERSION=0.17.0
+ARG ZIG_SHA256=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
 ARG ZIG_MIRRORS="https://zig.linus.dev/zig"
 RUN ok=0; \
     for base in ${ZIG_MIRRORS} "https://ziglang.org/download/${ZIG_VERSION}"; do \
@@ -35,45 +29,72 @@ RUN ok=0; \
     [ "$ok" = 1 ] || { echo "zig ${ZIG_VERSION}: no source served the pinned sha256" >&2; exit 1; }; \
     mkdir -p /opt/zig && tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 && rm /tmp/zig.tar.xz && \
     /opt/zig/zig version
-ARG SM=121
 
-# the serving engine
-ARG TF_REPO
+ARG SM=121
+ARG TF_REPO=https://github.com/ashhart/TensorFold.git
 ARG TF_REF
+ARG XGRAMMAR_TAG=v0.2.8
+ARG XGRAMMAR_COMMIT=97787376faee5ed8466cfad57c99855e4ce2f6aa
+
+# Fetch upstream TensorFold at the pinned commit and apply any minimal local patches
 RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
     git fetch -q --depth 1 origin "${TF_REF}" && git checkout -q --detach FETCH_HEAD && \
     test "$(git rev-parse HEAD)" = "${TF_REF}"
-COPY zig/patches /opt/tf-patches
+COPY patches-upstream /opt/tf-patches-upstream
 RUN cd /tensorfold && \
-    for p in /opt/tf-patches/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
-RUN cd /tensorfold && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=${SM} -Doptimize=ReleaseFast \
-      --prefix /opt/tensorfold -j"$(nproc)" install native && \
-    test -x /opt/tensorfold/native/bin/tensorfold-native && test -x /opt/tensorfold/bin/tf-dsv41-lanes && \
-    mkdir -p /opt/tensorfold/share/doc/tensorfold && \
-    for f in LICENSE NOTICE ATTRIBUTION.md THIRD_PARTY_NOTICES.md LICENSES; do \
-      if [ -e "$f" ]; then cp -a "$f" /opt/tensorfold/share/doc/tensorfold/ || exit 1; fi; done && \
-    if [ -e tools/dsv41-zig/ATTRIBUTION.md ]; then cp -a tools/dsv41-zig/ATTRIBUTION.md /opt/tensorfold/share/doc/tensorfold/DSV41-ATTRIBUTION.md; fi && \
-    rm -rf /tensorfold /root/.cache/zig
+    for p in /opt/tf-patches-upstream/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
 
-# the inputs' tools (not the serving engine: nothing of this checkout but the four files below is kept)
-ARG INPUTS_REF
-RUN git init -q /tf-inputs && cd /tf-inputs && git remote add origin "${TF_REPO}" && \
-    git fetch -q --depth 1 origin "${INPUTS_REF}" && git checkout -q --detach FETCH_HEAD && \
-    test "$(git rev-parse HEAD)" = "${INPUTS_REF}"
-COPY zig/patches-inputs /opt/tf-inputs-patches
-RUN cd /tf-inputs && \
-    for p in /opt/tf-inputs-patches/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
-RUN cd /tf-inputs && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=${SM} -Doptimize=ReleaseFast \
-      --prefix /opt/inputs -j"$(nproc)" install && \
-    test -x /opt/inputs/bin/tf-dsv41-rank-cache && \
-    cp /opt/inputs/bin/tf-dsv41-rank-cache /opt/tensorfold/bin/ && \
-    mkdir -p /opt/tensorfold/tools/inputs && \
-    cp tools/dsv41-zig/inputs/make_token_map.py tools/dsv41-zig/kit/make_rope.py tools/dsv41-zig/kit/make_bias_vl.py \
-       /opt/tensorfold/tools/inputs/ && \
-    cp LICENSE /opt/tensorfold/share/doc/tensorfold/LICENSE-inputs-branch && \
-    rm -rf /tf-inputs /opt/inputs /root/.cache/zig
+# Build tp_mailbox.fatbin, dsv41-serve (tensorfold-dsv41 + tf-dsv41), dsv41-assets, and dsv41-engram-pack
+RUN cd /tensorfold && \
+    mkdir -p /opt/tensorfold/share /opt/tensorfold/lib /opt/tensorfold/share/doc/tensorfold && \
+    /usr/local/cuda/bin/nvcc -fatbin -O3 -std=c++17 -gencode=arch=compute_${SM},code=sm_${SM} \
+      -o /opt/tensorfold/share/tp_mailbox.fatbin zig/src/fabric/tp/mailbox.cu && \
+    /opt/zig/zig build dsv41-serve \
+      -Dnvcc=/usr/local/cuda/bin/nvcc -Ddsv41-nvcc=/usr/local/cuda/bin/nvcc \
+      -Dtp-fatbin=/opt/tensorfold/share/tp_mailbox.fatbin -Dsm=${SM} \
+      -Doptimize=ReleaseFast --prefix /opt/tensorfold -j4 && \
+    /opt/zig/zig build dsv41-assets dsv41-engram-pack \
+      -Doptimize=ReleaseFast --prefix /opt/tensorfold -j4 && \
+    test -x /opt/tensorfold/bin/tensorfold-dsv41 && \
+    test -x /opt/tensorfold/bin/tf-dsv41 && \
+    test -x /opt/tensorfold/bin/tf-dsv41-token-map && \
+    test -x /opt/tensorfold/bin/tf-dsv41-assets && \
+    test -x /opt/tensorfold/bin/tf-dsv41-engram-pack
 
-ARG PATCHES_HASH
-LABEL tf.patches=${PATCHES_HASH} tf.engine=zig tf.ref=${TF_REF} tf.inputs=${INPUTS_REF}
-ENV PATH=/opt/tensorfold/native/bin:/opt/tensorfold/bin:${PATH}
+# Build libtfgrammar.so (xgrammar v0.2.8) for structured output & required tool calls
+RUN git clone -q --depth 1 --branch "${XGRAMMAR_TAG}" --recurse-submodules --shallow-submodules \
+      https://github.com/mlc-ai/xgrammar /deps/xgrammar && \
+    test "$(git -C /deps/xgrammar rev-parse HEAD)" = "${XGRAMMAR_COMMIT}" && \
+    cd /tensorfold && \
+    /opt/zig/zig build grammar -Dxgrammar=/deps/xgrammar -Doptimize=ReleaseFast --prefix /grammar -j4 && \
+    cp /grammar/native/lib/libtfgrammar.so /opt/tensorfold/lib/ && \
+    for f in LICENSE NOTICE THIRD_PARTY_NOTICES.md LICENSES; do \
+      if [ -e "/tensorfold/$f" ]; then cp -a "/tensorfold/$f" /opt/tensorfold/share/doc/tensorfold/ || exit 1; fi; done && \
+    rm -rf /tensorfold /deps /grammar /root/.cache/zig
+
+# Build TurboJPEG 3.1.4.1 and libwebp 1.6.0 for native JPEG/WebP vision inputs
+ARG JPEG_TURBO_VERSION=3.1.4.1
+ARG JPEG_TURBO_SHA256=ecae8008e2cc9ade2f2c1bb9d5e6d4fb73e7c433866a056bd82980741571a022
+ARG WEBP_VERSION=1.6.0
+ARG WEBP_SHA256=e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
+RUN mkdir -p /codecs && cd /codecs && \
+    curl -fsSL -o jpeg.tar.gz "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${JPEG_TURBO_VERSION}/libjpeg-turbo-${JPEG_TURBO_VERSION}.tar.gz" && \
+    echo "${JPEG_TURBO_SHA256}  jpeg.tar.gz" | sha256sum -c - && tar -xzf jpeg.tar.gz && \
+    cmake -S "libjpeg-turbo-${JPEG_TURBO_VERSION}" -B jpeg-build -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/codecs/jpeg-turbo -DCMAKE_INSTALL_LIBDIR=lib -DENABLE_STATIC=OFF && \
+    cmake --build jpeg-build -j4 --target install && \
+    curl -fsSL -o webp.tar.gz "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-${WEBP_VERSION}.tar.gz" && \
+    echo "${WEBP_SHA256}  webp.tar.gz" | sha256sum -c - && tar -xzf webp.tar.gz && \
+    cmake -S "libwebp-${WEBP_VERSION}" -B webp-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+      -DCMAKE_INSTALL_PREFIX=/codecs/webp -DCMAKE_INSTALL_LIBDIR=lib -DWEBP_BUILD_ANIM_UTILS=OFF \
+      -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF -DWEBP_BUILD_GIF2WEBP=OFF -DWEBP_BUILD_IMG2WEBP=OFF \
+      -DWEBP_BUILD_VWEBP=OFF -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_WEBPMUX=OFF -DWEBP_BUILD_EXTRAS=OFF && \
+    cmake --build webp-build -j4 --target install && \
+    cp -P /codecs/jpeg-turbo/lib/libturbojpeg.so.0* /codecs/webp/lib/libwebpdecoder.so.3* /opt/tensorfold/lib/ && \
+    rm -rf /codecs
+
+ARG IMAGE_HASH
+LABEL tf.hash=${IMAGE_HASH} tf.engine=zig-dsv41 tf.repo=${TF_REPO} tf.ref=${TF_REF}
+ENV PATH=/opt/tensorfold/bin:${PATH} \
+    LD_LIBRARY_PATH=/opt/tensorfold/lib:${LD_LIBRARY_PATH}
 WORKDIR /workspace
