@@ -15,7 +15,7 @@ TensorFold
   modified and quoted as diff context stays under its authors' license).
 
 DeepSeek-V4.1-Flash (model, Engram tables, and reference vision/encoding code)
-  https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
+  https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
   Copyright (c) 2023-2026 DeepSeek. MIT License.
   Engram tables (shards 47 and 48) are downloaded by scripts/prepare.sh, not distributed here.
   tools/vision/inference/{vision.py,image_processor.py,config.json} are DeepSeek's reference vision modules (MIT).

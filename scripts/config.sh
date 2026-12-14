@@ -38,8 +38,8 @@ WORKER_MODEL_DIR="${WORKER_MODEL_DIR:-$MODEL_DIR}"
 MODEL_NAME="${MODEL_NAME:-$(basename "$MODEL_DIR")}"
 
 # External Engram tables (layers 1 & 14) from the base release, packed per rank via tf-dsv41-engram-pack.
-ENGRAM_ID="${ENGRAM_ID:-deepseek-ai/DeepSeek-V4.1-Flash-1017}"
-_erev=""; [[ "$ENGRAM_ID" == deepseek-ai/DeepSeek-V4.1-Flash-1017 ]] && _erev=1bae0e1088993b9b82de08f59de5be5a34e42170
+ENGRAM_ID="${ENGRAM_ID:-deepseek-ai/DeepSeek-V4.1-Flash-1214}"
+_erev=""; [[ "$ENGRAM_ID" == deepseek-ai/DeepSeek-V4.1-Flash-1214 ]] && _erev=1589ebaad349c28fa53ee02584ff0b48c1728522
 ENGRAM_REVISION="${ENGRAM_REVISION-$_erev}"
 ENGRAM_SHARDS="${ENGRAM_SHARDS:-model-00047-of-00048.safetensors model-00048-of-00048.safetensors}"
 declare -A ENGRAM_SHARD_SIZE=([model-00047-of-00048.safetensors]=101535150936 [model-00048-of-00048.safetensors]=101537926640)
