@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2026-12-15 (v1214)
 
 - Lower default shared FP8 MLA KV pool (`POOL_TOKENS`) from `2,097,152` (2.0M, `3.50 GiB/rank`) to `1,572,864` (1.5M, `2.62 GiB/rank`) in `scripts/config.sh`, `scripts/local.sh.example`, and `README.md`, freeing `~0.88 GiB/rank` of head/worker RAM headroom under multi-stream + vision workloads while retaining native 1M per-stream context (`CONTEXT=1048576`).
 - `zig/patches-upstream/0075` (fixes #163 — `Error: SharedFeedbackLost` under concurrent decoding):
@@ -46,6 +46,9 @@
   reasoning, and tool parameter keys/values while keeping all user/system/tool control-token spellings masked as ordinary BPE text.
   Verified exact token-count parity (`85 / 85 / 30 / 29`) against `DeepSeek-V4.1-Flash-1214/encoding/encoding.py` on both
   `/v1/chat/completions` and `/v1/messages/count_tokens`, plus `anthropiccheck.py` passing.
+
+## v1017 (Archive)
+
 - `start.sh` warns when `GRAPHS=1` and the pool (`POOL`, else `CONTEXT`) is not a multiple of 4096. A round's context
   bucket is capped at the pool (`round.zig` `bucketFor`), and an off-grid cap gives the indexer an `_index_score` tile
   count the kit has no captured variant for: at `CONTEXT=400000` a prompt past 262,144 positions failed with
