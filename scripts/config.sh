@@ -33,7 +33,7 @@ SOCKET_IFNAME="${SOCKET_IFNAME:-}"
 
 # ---------------------------------------------------------------- weights & Engram
 # Local directory holding the EXL3 (mul1) DeepSeek-V4.1-Flash checkpoint on this Spark (and synced to WORKER_MODEL_DIR).
-MODEL_DIR="${MODEL_DIR:-/home/zurih/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw}"
+MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw}"
 WORKER_MODEL_DIR="${WORKER_MODEL_DIR:-$MODEL_DIR}"
 MODEL_NAME="${MODEL_NAME:-$(basename "$MODEL_DIR")}"
 
