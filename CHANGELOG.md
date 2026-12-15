@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Lower default shared FP8 MLA KV pool (`POOL_TOKENS`) from `2,097,152` (2.0M, `3.50 GiB/rank`) to `1,572,864` (1.5M, `2.62 GiB/rank`) in `scripts/config.sh`, `scripts/local.sh.example`, and `README.md`, freeing `~0.88 GiB/rank` of head/worker RAM headroom under multi-stream + vision workloads while retaining native 1M per-stream context (`CONTEXT=1048576`).
 - `zig/patches-upstream/0075` (fixes #163 — `Error: SharedFeedbackLost` under concurrent decoding):
   - `dsv41` attaches its own DSpark row policy (`e.trim = x.policy.rows()`), which causes `windows.allocate()` to return early via `trimmed()` and skip `shared_reprobe.keep()`. Previously, `shared_reprobe.apply()` still ran on concurrent rounds, stranding `t.rows != null` (`inflight = true`) forever until `t.idle > cap + cap * peers` (385 rounds at `C=2`) aborted all streams in the round with `SharedFeedbackLost`.
   - Adding `if (e.trim != null) return;` in `shared_reprobe.apply()` (matching `shared_price.zig` and `lone_copy.zig`) eliminates the bug cleanly.

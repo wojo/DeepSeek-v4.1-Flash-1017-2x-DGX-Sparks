@@ -6,9 +6,9 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
 # WORKER_MODEL_DIR=/home/otheruser/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
 
-# Context & KV pool (defaults: 1M native per-stream context, 2.0M shared FP8 MLA KV pool, ~3.50 GiB/rank).
+# Context & KV pool (defaults: 1M native per-stream context, 1.5M shared FP8 MLA KV pool, ~2.62 GiB/rank).
 # CONTEXT=1048576
-# POOL_TOKENS=2097152
+# POOL_TOKENS=1572864
 # FLOOR_GIB=3.5
 # FLOOR_HARD_GIB=2.0
 # SERVE_DIP_GIB=2.0
