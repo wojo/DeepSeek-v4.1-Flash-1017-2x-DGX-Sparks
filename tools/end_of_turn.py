@@ -15,7 +15,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
-from client import API_URL, open_url  # noqa: E402
+from client import API_URL, MODEL, open_url  # noqa: E402
 
 TASKS = [
     "Écris une fonction Python `fusionne_tries(listes)` qui fusionne une liste de listes triées en une seule liste triée, en O(N log k) avec heapq. Réponds uniquement avec le code.",
@@ -31,7 +31,7 @@ OFF = {"chat_template_kwargs": {"enable_thinking": False}}
 
 
 def post(path: str, body: dict) -> dict:
-    req = urllib.request.Request(API_URL + path, json.dumps({"model": "DeepSeek-V4.1-Flash-1017", **body}).encode(),
+    req = urllib.request.Request(API_URL + path, json.dumps({"model": MODEL, **body}).encode(),
                                  {"Content-Type": "application/json"})
     with open_url(req, timeout=900) as r:
         return json.load(r)

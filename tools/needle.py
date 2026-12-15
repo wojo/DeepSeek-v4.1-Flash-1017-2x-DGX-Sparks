@@ -6,13 +6,12 @@ tokens; default 248000, ~195k tokens. API_URL / PORT as in client.py). Exit code
 From the GLM-5.3-Flash recipe (Mia's AI Lab); the window here is 1,048,576 tokens, so a size of ~1,200,000 reaches ~950k.
 """
 import json
-import os
 import sys
 import time
 import urllib.request
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
-from client import URL, open_url, prose  # noqa: E402
+from client import URL, MODEL, open_url, prose  # noqa: E402
 
 SECRET = "violet-harbor-7291"
 
@@ -24,7 +23,7 @@ def main() -> None:
     at = int(len(hay) * 0.6)
     hay.insert(at, f"Remember this: the secret passphrase is {SECRET}")
     prompt = ". ".join(hay) + "\n\nWhat is the secret passphrase mentioned in the text above? Reply with the passphrase only."
-    body = {"model": os.environ.get("MODEL", "DeepSeek-V4.1-Flash-1017"), "max_tokens": 2048, "temperature": 0, "seed": 1234,
+    body = {"model": MODEL, "max_tokens": 2048, "temperature": 0, "seed": 1234,
             "messages": [{"role": "user", "content": prompt}]}
     t0 = time.time()
     req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})

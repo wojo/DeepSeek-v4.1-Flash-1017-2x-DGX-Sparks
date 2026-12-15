@@ -64,7 +64,8 @@ import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
-from checklib import SPILL_FIELDS, KV_FIELDS, KV_GAUGES, KV_PART_FIELDS  # noqa: E402  (the engine's names, one list)
+from checklib import (  # noqa: E402
+    DEFAULT_MODEL, SPILL_FIELDS, KV_FIELDS, KV_GAUGES, KV_PART_FIELDS)
 
 WORDS = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec "
          "romeo sierra tango uniform victor whiskey xray yankee zulu").split()
@@ -857,7 +858,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18888)
-    ap.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
+    ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--parallel", type=int, default=8)
     ap.add_argument("--context", type=int, default=1048576, help="the window one request may use")
     ap.add_argument("--pool", type=int, default=0, help="total pool positions (default: the context)")

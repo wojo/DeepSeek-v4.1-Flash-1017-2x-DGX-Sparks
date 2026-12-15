@@ -43,7 +43,7 @@ def ask(url, model, content, max_tokens, seed, timeout):
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--url", default="http://127.0.0.1:8888")
-    p.add_argument("--model", default="DeepSeek-V4.1-Flash-1017")
+    p.add_argument("--model", default=exact.DEFAULT_MODEL)
     p.add_argument("--long-words", type=int, default=64000, help="words of the long prompt (about 1.1 tokens a word)")
     p.add_argument("--delay", type=float, default=8.0, help="seconds after the long request starts that the short one is sent")
     p.add_argument("--salt", default="yieldtest")

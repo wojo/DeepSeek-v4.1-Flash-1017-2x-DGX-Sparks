@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Serve DeepSeek-V4.1-Flash-1017 (EXL3 mul1) on two DGX Sparks with upstream TensorFold (ashhart/TensorFold):
+# Serve DeepSeek-V4.1-Flash-1214 (EXL3 mul1) on two DGX Sparks with upstream TensorFold (ashhart/TensorFold):
 #   - Rank 0 (this Spark): tensorfold-dsv41 serve /model ... (OpenAI/Anthropic API on PORT)
 #   - Rank 1 (WORKER):     tf-dsv41 follow /model /assets
 # Usage: ./start.sh [restart] [extra tensorfold-dsv41 serve args]
@@ -25,7 +25,7 @@ for v in CONTEXT POOL_TOKENS PARALLEL MAX_TOKENS; do
 done
 (( CONTEXT <= 1048576 )) || die "CONTEXT is at most 1048576, not $CONTEXT"
 (( PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
-[[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh)$ ]] || die "REASONING_EFFORT must be low, medium, high or xhigh"
+[[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "REASONING_EFFORT must be low, medium, high, xhigh or max"
 nccl_extra_collect
 check_workers
 need_workers
@@ -44,7 +44,7 @@ B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
 source ./scripts/banner.sh
 echo
 banner
-printf '\n%s  TensorFold (ashhart/TensorFold @ %s) · DeepSeek-V4.1-Flash-1017%s\n' "$M" "${TF_REF:0:8}" "$R"
+printf '\n%s  TensorFold (ashhart/TensorFold @ %s) · %s%s\n' "$M" "${TF_REF:0:8}" "$SERVED_NAME" "$R"
 printf '%s  %s · 2 x DGX Spark · %s slots · %s ctx / %s pool · EXL3 mul1 · port %s%s\n\n' \
   "$D" "$MODEL_NAME" "$PARALLEL" "$CONTEXT" "$POOL_TOKENS" "$PORT" "$R"
 
@@ -222,7 +222,7 @@ if [[ "${VISION:-1}" == 1 ]]; then
           --model /model --host '$VISION_BIND' --port '$VISION_PORT' \
           --max-images '$VISION_MAX_IMAGES' --max-rows '$VISION_MAX_ROWS' >/dev/null" \
         || die "could not start vision sidecar on $(worker_host 1)"
-      for _ in $(seq 1 60); do
+      for _ in $(seq 1 "$VISION_WAIT"); do
         worker 1 "ss -ltn 'sport = :$VISION_PORT' 2>/dev/null | grep -q LISTEN" && break
         sleep 1
       done
@@ -244,7 +244,7 @@ if [[ "${VISION:-1}" == 1 ]]; then
         "$IMAGE" /vision/vision_encoder.py \
           --model /model --host "$VISION_BIND" --port "$VISION_PORT" \
           --max-images "$VISION_MAX_IMAGES" --max-rows "$VISION_MAX_ROWS" >/dev/null
-      for _ in $(seq 1 60); do
+      for _ in $(seq 1 "$VISION_WAIT"); do
         ss -ltn "sport = :$VISION_PORT" 2>/dev/null | grep -q LISTEN && break
         sleep 1
       done

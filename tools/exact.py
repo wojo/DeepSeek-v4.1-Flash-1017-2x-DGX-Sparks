@@ -35,9 +35,12 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
+from served_model import default_model  # noqa: E402
+
 SCHEMA = 1
 PROMPT_SET = 2   # 2 adds len_30000/50000/64000/100000 and the conv_* scenario; records of set 1 cannot be used with --like
-DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1017"
+DEFAULT_MODEL = default_model()
 WORDS = ("time year people way day man thing woman life child world school state family student group country "
          "problem hand part place case week company system program question work government number night point "
          "home water room mother area money story fact month lot right study book eye job word business issue "
@@ -386,7 +389,7 @@ def main() -> int:
     r = sub.add_parser("record")
     r.add_argument("--url", default=os.environ.get("API_URL", "http://127.0.0.1:" + os.environ.get("PORT", "8888")),
                    help="server root or .../v1 (default API_URL or http://127.0.0.1:$PORT)")
-    r.add_argument("--model", default=os.environ.get("MODEL", DEFAULT_MODEL))
+    r.add_argument("--model", default=DEFAULT_MODEL)
     r.add_argument("--out", required=True)
     r.add_argument("--label", default="")
     r.add_argument("--drafts", choices=("auto", "on", "off"), default="auto", help="label only: how the server was started")

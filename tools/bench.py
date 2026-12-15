@@ -40,8 +40,11 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
+from served_model import default_model  # noqa: E402
+
 SCHEMA = 1
-DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1017"
+DEFAULT_MODEL = default_model()
 SECRET = "violet-harbor-7291"
 # Same word list as tools/client.py, so prompt token counts match the other checks (~0.82 tokens per prose "size").
 WORDS = ("time year people way day man thing woman life child world school state family student group country "
@@ -350,7 +353,7 @@ def default_base() -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default=default_base())
-    ap.add_argument("--model", default=os.environ.get("MODEL", DEFAULT_MODEL))
+    ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--suite", default="prefill,decode,multi,needle")
     ap.add_argument("--label", default="")
     ap.add_argument("--out", help="write the JSON here (always printed as a summary table too)")
