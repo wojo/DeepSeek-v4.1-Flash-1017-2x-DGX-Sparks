@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:32:39 +0200
+Subject: [PATCH] dsv41: 0076 resume and save text prefix before first image in
+ prompt cache (#169)
+
+---
+ zig/src/families/deepseek_v41/target.zig | 18 ++++++++++++++----
+ 1 file changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 00b97e84..d1c764a4 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -194,10 +194,17 @@ pub const GpuTarget = struct {
+             t.f.vision = &vrows.?;
+             break :blk vid_ids_owned.?;
+         } else ids;
+-        const at: usize = if (t.sessions != null and imgs.len == 0) blk: {
+-            const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, eff_ids, max_new orelse 0);
++        const text_end: usize = if (imgs.len > 0) blk: {
++            var m: usize = eff_ids.len;
++            for (imgs) |im| m = @min(m, @as(usize, im.at));
++            break :blk m;
++        } else eff_ids.len;
++        const at: usize = if (t.sessions != null and (imgs.len == 0 or text_end >= ced.session_min)) blk: {
++            const probe = eff_ids[0..text_end];
++            const extra: u64 = @intCast(eff_ids.len - text_end);
++            const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, (max_new orelse 0) + extra);
+             if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+-            break :blk @intCast(r.at);
++            break :blk @intCast(@min(r.at, text_end));
+         } else 0;
+         if (slot < t.last_resumed.len) t.last_resumed[slot] = at;
+         const rest = eff_ids[at..];
+@@ -206,7 +213,10 @@ pub const GpuTarget = struct {
+             const sp = pk.promptSplit(rest.len, .verify);
+             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
+             // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
+-            const save_at: ?u64 = if (t.sessions != null and imgs.len == 0) ced.savePoint(eff_ids.len, at) else null;
++            const save_at: ?u64 = if (t.sessions == null) null else if (imgs.len == 0) ced.savePoint(eff_ids.len, at) else blk: {
++                const s_at = ced.savePoint(text_end + 1, at) orelse break :blk null;
++                break :blk if (s_at <= at + sp.prefill) s_at else null;
++            };
+             if (save_at) |s_at| {
+                 const cut: usize = @intCast(s_at);
+                 try t.f.prefill(eff_ids[at..cut]);
+-- 
+2.43.0
+
