@@ -74,7 +74,10 @@ fi
 log "Image $IMAGE identical on both Sparks"
 
 # ---------------------------------------------------------------- 3. local weights (mul1 EXL3) + sync to worker
-[[ -d "$MODEL_DIR" ]] || die "MODEL_DIR does not exist: $MODEL_DIR"
+[[ -d "$MODEL_DIR" ]] || die "MODEL_DIR does not exist: $MODEL_DIR
+  Download the EXL3 checkpoint first, e.g.:
+    hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw --local-dir \"$MODEL_DIR\"
+  Or set MODEL_DIR in scripts/local.sh to your existing checkpoint path."
 for f in config.json tokenizer.json model.safetensors.index.json; do
   [[ -s "$MODEL_DIR/$f" ]] || die "MODEL_DIR $MODEL_DIR is missing $f"
 done

@@ -19,6 +19,7 @@ import urllib.request
 import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
+from client import open_url  # noqa: E402
 from served_model import default_model  # noqa: E402
 
 args = sys.argv[1:]
@@ -43,7 +44,7 @@ failed = []
 def post(body, timeout=900):
     req = urllib.request.Request(URL + "/v1/chat/completions", json.dumps(body).encode(), {"content-type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with open_url(req, timeout=timeout) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
         return {"error": e.read().decode(errors="replace")}

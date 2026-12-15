@@ -2,7 +2,19 @@
 
 ## Unreleased
 
-- Enable multi-slot prefix KV caching (`SESSION_SLOTS=1` → `TF_DSV41_SESSION_SLOTS=1` in `scripts/config.sh`):
+- `zig/patches-upstream/0075` (fixes #163 — `Error: SharedFeedbackLost` under concurrent decoding):
+  - `dsv41` attaches its own DSpark row policy (`e.trim = x.policy.rows()`), which causes `windows.allocate()` to return early via `trimmed()` and skip `shared_reprobe.keep()`. Previously, `shared_reprobe.apply()` still ran on concurrent rounds, stranding `t.rows != null` (`inflight = true`) forever until `t.idle > cap + cap * peers` (385 rounds at `C=2`) aborted all streams in the round with `SharedFeedbackLost`.
+  - Adding `if (e.trim != null) return;` in `shared_reprobe.apply()` (matching `shared_price.zig` and `lone_copy.zig`) eliminates the bug cleanly.
+- `zig/patches-upstream/0076` (fixes #169 — prompt cache skipped for requests with images):
+  - Patch `0074` disabled session lookup and snapshot whenever `imgs.len > 0`, forcing full re-prefill from token 0 on every turn after an image entered a conversation.
+  - Now resumes and saves the pure-text prefix strictly before the first image (`text_end`), preserving exact prefix reuse without ever caching image pseudo-IDs.
+- Script, config, and tooling fixes (#160, #161, #162, #164, #166, #167, #172):
+  - Auto-disable `DRAFT_CHAIN` / `DRAFT_CHAIN_CUDA` when `PARALLEL=1` so single-slot launches don't fail AOT with `ChainWithoutSlotDrafts` (#162); forward optional `GRAPH_FLOOR_GIB` / `GRAPHS_MAX` in `scripts/config.sh` (#158).
+  - Add configurable `VISION_WAIT` (default `300s`), allow `max` in `REASONING_EFFORT`, and replace remaining hardcoded `DeepSeek-V4.1-Flash-1017` strings with `SERVED_NAME` / `DeepSeek-V4.1-Flash-1214` (#166).
+  - Support `API_KEY` / `API_KEY_FILE` in `tools/validate.py` via `client.open_url` (#160).
+  - Print exact `hf download` instructions when `MODEL_DIR` is missing in `scripts/prepare.sh` and add EXL3 download + troubleshooting docs to `README.md` (#161, #167).
+  - Add boot-safe `systemd/supervise.sh` wrapper for `systemd/dsv41-tensorfold.service` (#172).
+- Enable multi-slot prefix KV caching (`SESSION_SLOTS=1` → `TF_DSV41_SESSION_SLOTS=1` in `scripts/config.sh`, #162, #164):
   - Previously, `scripts/config.sh` set `TF_DSV41_SESSIONS=1` and mounted `/sessions`, but with the default `PARALLEL=4`,
     TensorFold automatically disabled sessions (`sessions: off with 4 live slots`) unless `TF_DSV41_SESSION_SLOTS=1` was also
     passed — causing every multi-turn request to re-prefill from scratch (`cached=0`).
