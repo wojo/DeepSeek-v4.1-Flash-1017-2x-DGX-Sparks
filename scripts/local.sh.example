@@ -10,7 +10,7 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # CONTEXT=1048576
 # POOL_TOKENS=2097152
 # FLOOR_GIB=3.5
-# FLOOR_HARD_GIB=2.5
+# FLOOR_HARD_GIB=2.0
 # SERVE_DIP_GIB=2.0
 
 # Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
