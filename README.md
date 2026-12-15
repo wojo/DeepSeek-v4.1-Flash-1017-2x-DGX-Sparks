@@ -66,6 +66,8 @@ Measured on 2× NVIDIA DGX Spark (`spark5` + `spark6`, dual-rail 200 GbE RoCEv2,
 - **Matched GPU clocks** on both Sparks (`nvidia-smi -lgc 0,2200`).
 - **Direct ConnectX-7 QSFP link** with IPv4 addresses on both PCIe twin interfaces (dual-rail RoCEv2, GID 3).
 - **Key-based SSH** from head (`spark5`) to worker (`spark6`), Docker with NVIDIA Container Toolkit on both, and local NVMe storage for weights + packed Engram shards on both Sparks.
+- **Disk and downloads:** ~390 GiB downloaded to the head — the EXL3 checkpoint (`198 GiB`, kept in full on **both** Sparks; each rank loads ~99 GiB of it) and Engram shards 47 & 48 (`~189 GiB`, head only). Packing adds ~94 GiB per Spark, and the head briefly stages the worker's ~94 GiB pack as well, so allow ~600 GiB free on the head and ~300 GiB on the worker.
+- **Hugging Face CLI** (`hf`) on the head: `pip install -U huggingface_hub` (in a virtualenv where the system Python is externally managed).
 
 ---
 
@@ -76,7 +78,10 @@ git clone https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks.gi
 cd DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks
 cp scripts/local.sh.example scripts/local.sh
 # Edit scripts/local.sh: set WORKER, FABRIC_PEER, MODEL_DIR, WORKER_MODEL_DIR
-./scripts/prepare.sh   # builds Docker image (0001-0074), syncs weights, packs Engram, generates sm_121 AOT assets
+# Download the EXL3 mul1 checkpoint (198 GiB) to MODEL_DIR on the head; prepare.sh does not fetch it, only syncs it to the worker
+hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw \
+  --local-dir ~/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
+./scripts/prepare.sh   # builds Docker image (0001-0074), syncs weights, downloads (~189 GiB) and packs Engram, generates sm_121 AOT assets
 ./start.sh             # launches rank 1 on worker, rank 0 on head, runs smoke test
 ```
 
@@ -113,6 +118,14 @@ Settings load in order: environment → `scripts/local.sh` → `.env` → defaul
 | `THINKING`, `REASONING_EFFORT` | `1`, `high` | Default reasoning mode |
 | `FLOOR_GIB`, `FLOOR_HARD_GIB`, `SERVE_DIP_GIB`, `MEMGUARD_GIB` | `3.5` / `2.0` / `2.0` / `2.0` | Memory admission floors, serve-dip reserve (`4.0 GiB` post-boot required), and `memguard` watchdog |
 | `HOST`, `PORT`, `SERVED_NAME` | `0.0.0.0`, `8888`, `DeepSeek-V4.1-Flash-1214` | API bind address and served model name |
+
+---
+
+## Troubleshooting
+
+- **`prepare.sh`: `MODEL_DIR does not exist`** — the EXL3 checkpoint is not downloaded by `prepare.sh`. Fetch it with the `hf download` line in [Quick Start](#quick-start) (or point `MODEL_DIR` at where it already is), then re-run `./scripts/prepare.sh`; finished steps are skipped.
+- **Engram download: `PermissionError` under `~/.cache/huggingface/hub/.locks`** — an earlier container wrote that cache as root. Set `HF_CACHE` in `scripts/local.sh` to a directory you own (for example `HF_CACHE=$HOME/.cache/dsv41-hf`) and re-run `./scripts/prepare.sh`.
+- **`start.sh`: `PoolDoesNotFit` after the weights load** — each rank checks `MemAvailable - pool - measured boot growth - SERVE_DIP_GIB >= FLOOR_HARD_GIB` and both ranks exit (code 70) when either fails; the failing rank's `error: kv:` line shows the numbers. First stop anything else holding memory on either Spark (another model server, also one with a Docker restart policy). If it still does not fit, lower `POOL_TOKENS` in `scripts/local.sh`, and/or use the lower floors from `scripts/local.sh.example` (`FLOOR_GIB=3.5`, `FLOOR_HARD_GIB=2.5`, `SERVE_DIP_GIB=2.0`), which leave less headroom above the `MEMGUARD_GIB` watchdog. Boot growth varies by about a GiB between launches, so treat the "largest that does" hint as approximate. As one data point, a stock pair with a desktop session on the head failed at the default `POOL_TOKENS=2097152` and booted with `POOL_TOKENS=1048576` plus those floors (4.8 GiB available on the head after load).
 
 ---
 
