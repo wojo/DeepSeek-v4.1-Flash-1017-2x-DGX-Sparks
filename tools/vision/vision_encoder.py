@@ -19,6 +19,7 @@ Over it the reply is {"ok": false, "code": "too_many_rows", "error"} and encodin
 """
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -293,23 +294,29 @@ def handle(req):
     limit, total = row_limit(req), 0
     out, blobs = [], []
     with _lock:
-        for k, r in enumerate(recs, 1):
-            t0 = time.time()
-            raw = fetch(r)
-            patches, types, grid = measure(raw)
-            total += types.numel()
-            if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
-                raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
-                                  % (limit, k, len(recs), total))
-            span, g = encode(patches, types, grid)
-            assert span.shape[0] == types.numel(), (span.shape, types.numel())
-            torch.cuda.synchronize()
-            ms = 1e3 * (time.time() - t0)
-            blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
-            h = hashlib.sha256(raw).digest()
-            out.append({"rows": span.shape[0], "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
-                        "bytes": len(raw)})
-            log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({span.shape[0]} rows) in {ms:.0f} ms")
+        try:
+            for k, r in enumerate(recs, 1):
+                t0 = time.time()
+                raw = fetch(r)
+                patches, types, grid = measure(raw)
+                total += types.numel()
+                if total > limit:  # stop here, before the ViT runs on this image: it and the rest are never encoded
+                    raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
+                                      % (limit, k, len(recs), total))
+                span, g = encode(patches, types, grid)
+                assert span.shape[0] == types.numel(), (span.shape, types.numel())
+                torch.cuda.synchronize()
+                ms = 1e3 * (time.time() - t0)
+                blobs.append(span.view(torch.int16).cpu().numpy().tobytes())
+                rows = span.shape[0]
+                del patches, types, span
+                h = hashlib.sha256(raw).digest()
+                out.append({"rows": rows, "hash": int.from_bytes(h[:8], "little"), "grid": g, "ms": round(ms, 1),
+                            "bytes": len(raw)})
+                log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
+        finally:
+            gc.collect()
+            torch.cuda.empty_cache()
     return out, b"".join(blobs)
 
 

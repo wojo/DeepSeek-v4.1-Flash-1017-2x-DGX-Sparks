@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Vision sidecar memory & cluster balance (`tools/vision/vision_encoder.py`, `scripts/config.sh`, `start.sh`, `stop.sh`):
+  - Release PyTorch CUDA activation cache in `vision_encoder.py`: `handle()` now deletes per-image intermediate tensors (`patches`, `types`, `span`) and runs `gc.collect()` + `torch.cuda.empty_cache()` in a `finally:` block after every request while keeping ViT/aligner weights preloaded and warm, preventing permanent ~1.4 GiB unified-memory growth after multi-image batches.
+  - Added optional `VISION_ON_WORKER=1` (default `0`): runs `dsv41-vision` on the worker Spark over CX7 (auto-binding to `LINK_WORKER_ADDR[1]` / `FABRIC_PEER`, or explicit `VISION_ADDR`) to balance head vs worker memory when the head carries extra host services. `stop.sh` now stops and removes `dsv41-vision` on both head and workers so no orphan container is left behind.
+  - Lowered default `MEMGUARD_GIB` from `2.5` to `2.0` (aligned with `FLOOR_HARD_GIB=2.0`, `FLOOR_GIB=3.5`, `SERVE_DIP_GIB=2.0`) to prevent false `memguard` kills during normal serving dips on 121 GiB Sparks.
 - `zig/patches-upstream/0074` + `tools/vision/` (`VISION=1`, `VISION_MAX_IMAGES=50`, `VISION_MAX_ROWS=40000`, `POOL_TOKENS=2097152`):
   adds full vision (up to **50 images/request**) and **video (`video_url`)** support to CUDA `dsv41-serve`. Four zero-spill CUDA
   kernels (`dsv41_vision_fill`, `dsv41_image_keep`, `dsv41_image_split`, `dsv41_image_merge`) wire TensorFold's `forward_hooks.Vision`

@@ -12,9 +12,12 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # FLOOR_GIB=3.5
 # FLOOR_HARD_GIB=2.0
 # SERVE_DIP_GIB=2.0
+# MEMGUARD_GIB=2.0
 
 # Vision & video sidecar (defaults: enabled on 127.0.0.1:18950, up to 50 images/frames, 40K visual tokens).
+# Set VISION_ON_WORKER=1 to run the sidecar on the worker over CX7 when the head Spark is tighter on RAM.
 # VISION=1
+# VISION_ON_WORKER=0
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 
