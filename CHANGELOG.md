@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Enable multi-slot prefix KV caching (`SESSION_SLOTS=1` → `TF_DSV41_SESSION_SLOTS=1` in `scripts/config.sh`):
+  - Previously, `scripts/config.sh` set `TF_DSV41_SESSIONS=1` and mounted `/sessions`, but with the default `PARALLEL=4`,
+    TensorFold automatically disabled sessions (`sessions: off with 4 live slots`) unless `TF_DSV41_SESSION_SLOTS=1` was also
+    passed — causing every multi-turn request to re-prefill from scratch (`cached=0`).
+  - Forwarding `SESSION_SLOTS` (default `1`) activates prefix caching across all live slots (~0.1 GiB boot delta).
+    Verified on 2× DGX Spark (`PARALLEL=4`, `DRAFTS=1`, `VISION=1`): `tools/prompt_reuse.py 40000 --require-counter` PASS
+    (`0%` → `99%` cached, `11.6 s` → `0.6–0.7 s`), ~94K-token multi-turn `33.54 s` → `0.48 s` (`100%` cached), interleaved
+    7-image vision + 4-slot concurrent text/vision clean, `toolcheck.py` PASS, `needle.py` (194,871 tok) PASS.
 - Vision sidecar memory & cluster balance (`tools/vision/vision_encoder.py`, `scripts/config.sh`, `start.sh`, `stop.sh`):
   - Release PyTorch CUDA activation cache in `vision_encoder.py`: `handle()` now deletes per-image intermediate tensors (`patches`, `types`, `span`) and runs `gc.collect()` + `torch.cuda.empty_cache()` in a `finally:` block after every request while keeping ViT/aligner weights preloaded and warm, preventing permanent ~1.4 GiB unified-memory growth after multi-image batches.
   - Added optional `VISION_ON_WORKER=1` (default `0`): runs `dsv41-vision` on the worker Spark over CX7 (auto-binding to `LINK_WORKER_ADDR[1]` / `FABRIC_PEER`, or explicit `VISION_ADDR`) to balance head vs worker memory when the head carries extra host services. `stop.sh` now stops and removes `dsv41-vision` on both head and workers so no orphan container is left behind.
