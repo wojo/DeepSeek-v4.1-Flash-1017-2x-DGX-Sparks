@@ -2,7 +2,9 @@
 WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-copy-id user@192.0.2.2)
 # FABRIC_PEER=192.0.2.12       # Worker's ConnectX-7 IPv4 address (when WORKER is reached over another network)
 
-# Local EXL3 (mul1) DeepSeek-V4.1-Flash-1214 checkpoint path on this Spark (synced to WORKER_MODEL_DIR by prepare.sh).
+# Checkpoint variant: 0 = stock 1214 EXL3 (default), 1 = DERISKED EXL3 (Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw).
+# DERISKED=0
+# Local EXL3 (mul1) checkpoint path on this Spark (auto-selected from DERISKED; synced to WORKER_MODEL_DIR by prepare.sh).
 # MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
 # WORKER_MODEL_DIR=/home/otheruser/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
 

@@ -32,8 +32,25 @@ MASTER_ADDR="${MASTER_ADDR:-}"
 SOCKET_IFNAME="${SOCKET_IFNAME:-}"
 
 # ---------------------------------------------------------------- weights & Engram
-# Local directory holding the EXL3 (mul1) DeepSeek-V4.1-Flash checkpoint on this Spark (and synced to WORKER_MODEL_DIR).
-MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw}"
+# DERISKED=0: Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw (default)
+# DERISKED=1: Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw
+DERISKED="${DERISKED:-0}"
+if [[ "$DERISKED" == 1 ]]; then
+  MODEL_REPO="${MODEL_REPO:-Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw}"
+  MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw}"
+  SERVED_NAME="${SERVED_NAME:-DeepSeek-V4.1-Flash-1214-DERISKED}"
+elif [[ "$DERISKED" == 0 ]]; then
+  MODEL_REPO="${MODEL_REPO:-Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw}"
+  MODEL_DIR="${MODEL_DIR:-$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw}"
+  SERVED_NAME="${SERVED_NAME:-DeepSeek-V4.1-Flash-1214}"
+else
+  printf '[config.sh] ERROR: DERISKED must be 0 or 1 (got: %s)\n' "$DERISKED" >&2
+  exit 1
+fi
+if [[ "$DERISKED" == 1 && "$MODEL_DIR" == "$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw" ]]; then
+  printf '[config.sh] ERROR: DERISKED=1 cannot reuse the regular MODEL_DIR (%s); remove MODEL_DIR from scripts/local.sh or set a separate path.\n' "$MODEL_DIR" >&2
+  exit 1
+fi
 WORKER_MODEL_DIR="${WORKER_MODEL_DIR:-$MODEL_DIR}"
 MODEL_NAME="${MODEL_NAME:-$(basename "$MODEL_DIR")}"
 
@@ -70,7 +87,6 @@ IMAGE="${IMAGE:-tensorfold-dsv41:$TAG_BASE-$(image_hash)}"
 CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"
 
 # ---------------------------------------------------------------- serving
-SERVED_NAME="${SERVED_NAME:-DeepSeek-V4.1-Flash-1214}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
 CONTEXT="${CONTEXT:-1048576}"
