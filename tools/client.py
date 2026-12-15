@@ -6,8 +6,11 @@ import sys
 import urllib.error
 import urllib.request
 
+from served_model import default_model
+
 API_URL = os.environ.get("API_URL", "http://127.0.0.1:" + os.environ.get("PORT", "8888")).rstrip("/")
 URL = API_URL + "/v1/chat/completions"
+MODEL = default_model()
 
 
 def _api_key() -> str:

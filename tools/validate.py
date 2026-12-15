@@ -11,11 +11,15 @@ import base64
 import concurrent.futures as cf
 import io
 import json
+import os
 import struct
 import sys
 import time
 import urllib.request
 import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python3 -I does not add the script's folder
+from served_model import default_model  # noqa: E402
 
 args = sys.argv[1:]
 
@@ -30,7 +34,7 @@ def arg(name, default):
 
 
 URL = args[0].rstrip("/") if args and not args[0].startswith("--") else "http://127.0.0.1:8888"
-MODEL = arg("--model", "DeepSeek-V4.1-Flash-1017")
+MODEL = arg("--model", default_model())
 SAVE = arg("--save", None)
 COMPARE = arg("--compare", None)
 failed = []

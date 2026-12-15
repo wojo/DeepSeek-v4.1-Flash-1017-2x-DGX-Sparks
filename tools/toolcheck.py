@@ -5,12 +5,11 @@ Usage: tools/toolcheck.py      (API_URL / PORT as in client.py; MODEL, default t
 From the GLM-5.3-Flash recipe (Mia's AI Lab).
 """
 import json
-import os
 import sys
 import urllib.request
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
-from client import URL, open_url  # noqa: E402
+from client import URL, MODEL, open_url  # noqa: E402
 TOOLS = [{"type": "function", "function": {
     "name": "add_tags", "description": "Attach tags to a document.",
     "parameters": {"type": "object", "required": ["doc_id", "tags"], "properties": {
@@ -19,7 +18,7 @@ TOOLS = [{"type": "function", "function": {
 
 
 def main() -> None:
-    body = {"model": os.environ.get("MODEL", "DeepSeek-V4.1-Flash-1017"), "max_tokens": 1024, "temperature": 0, "tools": TOOLS,
+    body = {"model": MODEL, "max_tokens": 1024, "temperature": 0, "tools": TOOLS,
             "messages": [{"role": "user", "content": "Tag document 42 with 'urgent', 'finance' and 'q3' using the tool."}]}
     req = urllib.request.Request(URL, json.dumps(body).encode(), {"Content-Type": "application/json"})
     msg = json.load(open_url(req, 600))["choices"][0]["message"]

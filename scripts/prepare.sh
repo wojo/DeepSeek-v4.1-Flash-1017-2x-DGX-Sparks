@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Prepare two DGX Sparks to serve DeepSeek-V4.1-Flash-1017 (EXL3 mul1) with upstream TensorFold (ashhart/TensorFold):
+# Prepare two DGX Sparks to serve DeepSeek-V4.1-Flash-1214 (EXL3 mul1) with upstream TensorFold (ashhart/TensorFold):
 #   1. Preflight: docker, GPU, ssh to WORKER, CX7 link detection
 #   2. Engine image (zig/Dockerfile: tensorfold-dsv41, tf-dsv41, tf-dsv41-token-map, tf-dsv41-assets,
 #      tf-dsv41-engram-pack, libtfgrammar.so, tp_mailbox.fatbin) built locally and synced to WORKER
 #   3. Local EXL3 (mul1) weights at MODEL_DIR verified and synced to WORKER_MODEL_DIR over CX7
-#   4. External Engram shards (47 & 48 of deepseek-ai/DeepSeek-V4.1-Flash-1017) downloaded and packed per rank
+#   4. External Engram shards (47 & 48 of deepseek-ai/DeepSeek-V4.1-Flash-1214) downloaded and packed per rank
 #      (engram-l{1,14}-r0of2.bin here, engram-l{1,14}-r1of2.bin on WORKER)
 #   5. Runtime assets (engram-token-map.bin, rope.bin, sigs.json, aot/ sm_121 Triton cubins) generated and synced
 #   6. Prepared marker written

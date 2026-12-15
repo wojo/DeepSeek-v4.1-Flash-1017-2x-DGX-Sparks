@@ -27,7 +27,7 @@ log "Labelling $IMAGE as $GHCR_IMAGE:$tag"
 docker build -q -t "$GHCR_IMAGE:$tag" -t "$GHCR_IMAGE:$latest" \
   --label org.opencontainers.image.source="$REPO_URL" \
   --label org.opencontainers.image.licenses=Apache-2.0 \
-  --label org.opencontainers.image.description="DeepSeek-V4.1-Flash-1017 EXL3 on two DGX Sparks: TensorFold native engine, dsv41 family, pins $hash" \
+  --label org.opencontainers.image.description="${SERVED_NAME} EXL3 on two DGX Sparks: TensorFold native engine, dsv41 family, pins $hash" \
   - <<<"FROM $IMAGE" >/dev/null
 # the labels above sit on top of the built image: its tf.patches label must come through unchanged
 [[ "$(docker image inspect -f '{{index .Config.Labels "tf.patches"}}' "$GHCR_IMAGE:$tag")" == "$hash" ]] ||

@@ -21,6 +21,9 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from served_model import default_model  # noqa: E402
+
 PY = sys.executable or "python3"
 FAST = ["--prefill-us-per-token", "3", "--decode-ms-per-token", "1"]
 results = []
@@ -97,7 +100,8 @@ def t_exact(work):
         g = subprocess.run(["git", "-C", ROOT, "show", "e65785c:tools/exact.py"], capture_output=True, text=True)
         if g.returncode == 0:
             open(old, "w").write(g.stdout)
-            run(work, "exact: old 4-stream tool records", [PY, "-I", old, "record", "--url", base.url, "--out", j("x-old.json")])
+            run(work, "exact: old 4-stream tool records", [PY, "-I", old, "record", "--url", base.url, "--out", j("x-old.json")],
+                env={"MODEL": default_model()})
             run(work, "exact: 8-stream record --like a 4-stream record", tool("exact.py") + [
                 "record", "--url", cand.url, "--out", j("x-new-like-old.json"), "--like", j("x-old.json")])
             run(work, "exact: compare 4-stream vs 8-stream record", tool("exact.py") + [

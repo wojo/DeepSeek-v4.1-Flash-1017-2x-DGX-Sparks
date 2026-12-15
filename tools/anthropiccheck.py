@@ -7,17 +7,15 @@ Usage: tools/anthropiccheck.py      (API_URL / PORT as in client.py). Exit code 
 """
 import http.client
 import json
-import os
 import sys
 import urllib.error
 import urllib.request
 
 sys.dont_write_bytecode = True           # no tools/__pycache__ from importing client
-from client import API_URL, open_url  # noqa: E402
+from client import API_URL, MODEL, open_url  # noqa: E402
 
 MESSAGES = API_URL + "/v1/messages"
 COUNT = MESSAGES + "/count_tokens"
-MODEL = os.environ.get("MODEL", "DeepSeek-V4.1-Flash-1017")
 HEADERS = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
 TOOLS = [{"name": "add_tags", "description": "Attach tags to a document.",
           "input_schema": {"type": "object", "required": ["doc_id", "tags"],
