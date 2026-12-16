@@ -26,6 +26,10 @@ done
 (( CONTEXT <= 1048576 )) || die "CONTEXT is at most 1048576, not $CONTEXT"
 (( PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "REASONING_EFFORT must be low, medium, high, xhigh or max"
+[[ "$SPARK_ATTIC" =~ ^(auto|0|1)$ ]] || die "SPARK_ATTIC must be auto, 0, or 1, not $SPARK_ATTIC"
+[[ "$SPARK_ATTIC_MIB" == auto || ( "$SPARK_ATTIC_MIB" =~ ^[1-9][0-9]*$ && $(( SPARK_ATTIC_MIB % 2 )) -eq 0 ) ]] || \
+  die "SPARK_ATTIC_MIB must be auto or a positive even integer (multiple of 2 MiB), not $SPARK_ATTIC_MIB"
+[[ "$SPARK_ATTIC_MAX_MIB" =~ ^[1-9][0-9]*$ ]] || die "SPARK_ATTIC_MAX_MIB must be a positive integer, not $SPARK_ATTIC_MAX_MIB"
 nccl_extra_collect
 check_workers
 need_workers
@@ -202,6 +206,107 @@ if (( ! DRY )); then
 fi
 ENGINE_ENV+=("TF_RANK_SECRET_FILE=/run/secrets/rank-secret")
 
+# ---------------------------------------------------------------- spark-attic (GB10 display carveout)
+ATTIC_ACTIVE=(0 0)
+ATTIC_MIB=(0 0)
+ATTIC_SOCK_DIR="$(dirname "$SPARK_ATTIC_SOCKET")"
+ATTIC_SOCK_NAME="$(basename "$SPARK_ATTIC_SOCKET")"
+
+attic_probe_cmd() {
+  python3 - "$SPARK_ATTIC_SOCKET" "$SPARK_ATTIC_KEY_FILE" "$SPARK_ATTIC_STATUS_FILE" \
+    "$SPARK_ATTIC_MIB" "$SPARK_ATTIC_MAX_MIB" "$SPARK_ATTIC" "$DRY" <<'PY'
+import json, os, stat, sys, time
+sock, key, st_path, req_mib, max_mib, mode, dry = sys.argv[1:8]
+max_mib = int(max_mib)
+dry = (dry == "1")
+try:
+    s = os.stat(sock)
+    if not stat.S_ISSOCK(s.st_mode):
+        print("missing"); sys.exit(0)
+except OSError:
+    print("missing"); sys.exit(0)
+if not os.path.exists(key):
+    print("missing_key"); sys.exit(0)
+
+def check_once():
+    if not os.path.exists(st_path):
+        if req_mib != "auto":
+            return f"ok {int(req_mib)} ? ?"
+        if mode == "1":
+            return f"ok {min(1792, max_mib) // 2 * 2} ? ?"
+        return "no_status"
+    try:
+        with open(st_path) as f:
+            d = json.load(f)
+    except Exception as e:
+        return f"bad_status:{e}"
+    every_s = int(d.get("every_s") or 10)
+    updated = d.get("updated")
+    if isinstance(updated, (int, float)) and updated > 0:
+        age = time.time() - updated
+        if age > max(60, every_s * 4):
+            return f"stale:{int(age)}s"
+    state = str(d.get("state") or "")
+    if state != "ready":
+        why = str(d.get("why") or "").replace(" ", "_")
+        return f"not_ready:{state}:{why}" if why else f"not_ready:{state}"
+    size_mib = int(d.get("size_mib") or 0)
+    largest = int(d.get("largest_mib") or d.get("free_mib") or 0)
+    lent = int(d.get("lent_mib") or 0)
+    draining = int(d.get("draining_mib") or 0)
+    ver = str(d.get("version") or "?")
+    avail = (largest // 2) * 2
+    if avail < 2 and (lent > 0 or draining > 0):
+        if dry:
+            avail = (size_mib // 2) * 2
+        else:
+            return "wait_reclaim"
+    if req_mib == "auto":
+        mib = (min(avail, max_mib) // 2) * 2
+    else:
+        want = int(req_mib)
+        if want > avail:
+            return f"insufficient:want={want}MiB,avail={avail}MiB"
+        mib = want
+    if mib < 2:
+        return f"empty:size={size_mib}MiB"
+    return f"ok {mib} {size_mib} {ver}"
+
+deadline = time.time() + (0 if dry else 12)
+while True:
+    res = check_once()
+    if res != "wait_reclaim" or time.time() >= deadline:
+        if res == "wait_reclaim":
+            res = "busy:slices_still_lent"
+        print(res)
+        break
+    time.sleep(1)
+PY
+}
+
+if [[ "$SPARK_ATTIC" != 0 ]]; then
+  for r in 0 1; do
+    if (( r == 0 )); then
+      _ahost="this node"
+      _ares=$(attic_probe_cmd 2>/dev/null) || _ares="probe_error"
+    else
+      _ahost="$(worker_host 1)"
+      _ares=$(worker 1 "$(declare -f attic_probe_cmd); SPARK_ATTIC_SOCKET=$(printf '%q' "$SPARK_ATTIC_SOCKET") SPARK_ATTIC_KEY_FILE=$(printf '%q' "$SPARK_ATTIC_KEY_FILE") SPARK_ATTIC_STATUS_FILE=$(printf '%q' "$SPARK_ATTIC_STATUS_FILE") SPARK_ATTIC_MIB=$(printf '%q' "$SPARK_ATTIC_MIB") SPARK_ATTIC_MAX_MIB=$(printf '%q' "$SPARK_ATTIC_MAX_MIB") SPARK_ATTIC=$(printf '%q' "$SPARK_ATTIC") DRY=$(printf '%q' "$DRY") attic_probe_cmd" 2>/dev/null) || _ares="probe_error"
+    fi
+    read -r _astatus _amib _asize _aver <<< "$_ares"
+    if [[ "$_astatus" == ok ]]; then
+      ATTIC_ACTIVE[r]=1
+      ATTIC_MIB[r]="$_amib"
+      log "spark-attic: rank $r ($_ahost): borrowing ${_amib} MiB display carveout (atticd ${_aver}, ${_asize} MiB pool)"
+    elif [[ "$SPARK_ATTIC" == 1 ]]; then
+      die "SPARK_ATTIC=1 required on rank $r ($_ahost), probe returned: $_ares (see https://github.com/bertholomus/spark-attic or set SPARK_ATTIC=auto/0)"
+    elif [[ "$_astatus" != missing ]]; then
+      warn "spark-attic: rank $r ($_ahost) skipped ($_ares); using ordinary device memory"
+    fi
+  done
+  unset _ahost _ares _astatus _amib _asize _aver
+fi
+
 step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
 
 if [[ "${VISION:-1}" == 1 ]]; then
@@ -253,6 +358,19 @@ if [[ "${VISION:-1}" == 1 ]]; then
   fi
 fi
 
+ATTIC_VOL_R1=""
+ATTIC_ENV_R1=()
+if (( ATTIC_ACTIVE[1] == 1 )); then
+  ATTIC_VOL_R1="-v $(printf '%q' "$ATTIC_SOCK_DIR"):/run/spark-attic -v $(printf '%q' "$SPARK_ATTIC_KEY_FILE"):/etc/spark-attic/key:ro"
+  ATTIC_ENV_R1=(
+    "TF_CUDA_CARVEOUT=1"
+    "TF_CUDA_CARVEOUT_SOURCE=daemon"
+    "TF_CUDA_CARVEOUT_SOCKET=/run/spark-attic/$ATTIC_SOCK_NAME"
+    "TF_CUDA_CARVEOUT_KEY_FILE=/etc/spark-attic/key"
+    "TF_CUDA_CARVEOUT_MIB=${ATTIC_MIB[1]}"
+  )
+fi
+
 cmd1="tf-dsv41 follow /model /assets"
 remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR && \
   docker run -d --name $CONTAINER_NAME $RUN_ARGS $SECCOMP_ARG_WORKER \
@@ -263,7 +381,8 @@ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE
     -v $WORKER_PREPARED_DIR:/prepared \
     -v $WORKER_SESSIONS_DIR:/sessions \
     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
-    $(envs "${ENGINE_ENV[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
+    ${ATTIC_VOL_R1} \
+    $(envs "${ENGINE_ENV[@]}" "${ATTIC_ENV_R1[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
     $(rank_nccl_env 1) \
     $IMAGE $cmd1"
 
@@ -283,7 +402,18 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$SESSIONS_DIR:/sessions"
       -v "$RUNTIME_CACHE_DIR:/cache")
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
-for x in "${ENGINE_ENV[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
+ATTIC_ENV_R0=()
+if (( ATTIC_ACTIVE[0] == 1 )); then
+  here+=(-v "$ATTIC_SOCK_DIR:/run/spark-attic" -v "$SPARK_ATTIC_KEY_FILE:/etc/spark-attic/key:ro")
+  ATTIC_ENV_R0=(
+    "TF_CUDA_CARVEOUT=1"
+    "TF_CUDA_CARVEOUT_SOURCE=daemon"
+    "TF_CUDA_CARVEOUT_SOCKET=/run/spark-attic/$ATTIC_SOCK_NAME"
+    "TF_CUDA_CARVEOUT_KEY_FILE=/etc/spark-attic/key"
+    "TF_CUDA_CARVEOUT_MIB=${ATTIC_MIB[0]}"
+  )
+fi
+for x in "${ENGINE_ENV[@]}" "${ATTIC_ENV_R0[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
 rank_nccl_args 0
 here+=("${NCCL_ARGS[@]}" "$IMAGE" "${SERVE[@]}")
 
@@ -335,11 +465,15 @@ fi
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 [[ "$HOST" == 0.0.0.0 || "$HOST" == "::" ]] || IP="$HOST"
 printf '\n%s  ✔ %s is now LIVE! on port %s%s\n\n' "$G" "$SERVED_NAME" "$PORT" "$R"
+_attic_line=""
+if (( ATTIC_ACTIVE[0] == 1 || ATTIC_ACTIVE[1] == 1 )); then
+  _attic_line=$'\n'"    Attic    rank 0: $( (( ATTIC_ACTIVE[0] == 1 )) && echo "${ATTIC_MIB[0]} MiB" || echo off ) · rank 1: $( (( ATTIC_ACTIVE[1] == 1 )) && echo "${ATTIC_MIB[1]} MiB" || echo off ) (spark-attic)"
+fi
 cat <<EOF
     API      http://${IP:-<spark-address>}:$PORT/v1   (model: $SERVED_NAME)
     Engine   ashhart/TensorFold @ ${TF_REF:0:12} (dsv41-serve)
     Weights  $MODEL_DIR (EXL3 mul1)
-    Window   $CONTEXT tokens · $PARALLEL slots · pool $POOL_TOKENS · drafts $( [[ "$DRAFTS" == 1 ]] && echo on || echo off)
+    Window   $CONTEXT tokens · $PARALLEL slots · pool $POOL_TOKENS · drafts $( [[ "$DRAFTS" == 1 ]] && echo on || echo off)${_attic_line}
     Logs     docker logs -f $CONTAINER_NAME   (rank 1: ssh $(worker_host 1) docker logs -f $CONTAINER_NAME)
     Restart  ./start.sh restart
     Stop     ./stop.sh

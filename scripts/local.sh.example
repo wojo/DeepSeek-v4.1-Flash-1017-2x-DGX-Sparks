@@ -27,6 +27,12 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000
 
+# Optional: spark-attic GB10 display carveout (https://github.com/bertholomus/spark-attic).
+# Defaults to auto: borrows unused display memory (~2 GiB/Spark on headless nodes) for the KV pool whenever atticd is ready.
+# SPARK_ATTIC=auto              # auto | 1 (require on both ranks) | 0 (disable)
+# SPARK_ATTIC_MIB=auto          # auto (largest free run up to SPARK_ATTIC_MAX_MIB) or even integer MiB (e.g. 1792, 2044)
+# SPARK_ATTIC_MAX_MIB=2044
+
 # Optional: Hugging Face cache / token (used by prepare.sh to download 1214 Engram shards 47 & 48).
 # HF_CACHE=$HOME/.cache/huggingface
 # HF_TOKEN=hf_...

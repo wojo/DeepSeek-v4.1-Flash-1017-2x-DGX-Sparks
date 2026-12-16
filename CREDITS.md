@@ -11,6 +11,7 @@ This repository is a recipe: scripts, a Dockerfile, and a patch series that run 
 ## Engine and Kernels
 
 - **[TensorFold](https://github.com/ashhart/TensorFold)** by **Ash Hart ([ashhart](https://github.com/ashhart))** and the TensorFold contributors (Apache-2.0): the native Zig (`0.17.0`) `dsv41-serve` engine, CUDA kernels, dual-rail RoCEv2 transport, and OpenAI-compatible server (`83b5b7f1`).
+- **[spark-attic](https://github.com/bertholomus/spark-attic)** by **bertholomus** (MIT OR Apache-2.0): GB10 display-carveout lending daemon (`atticd`) used optionally to place KV pool tensors in unused display memory on headless DGX Sparks.
 - **[jayleaton](https://github.com/jayleaton)**: DeepSeek-V4.1 EXL3 integration and reference Triton AOT / RoPE asset tooling ([`jayleaton/deepseek-v41-tensorfold-spark`](https://github.com/jayleaton/deepseek-v41-tensorfold-spark)).
 - **[Mia's AI Lab](https://github.com/MiaAI-Lab)**: the GB10 / 2× DGX Spark TP2 CUDA & Zig optimization patch series (`zig/patches-upstream/0001`–`0069`) — including FP8 `QMMA.16832` `mul1` prefill, full-vocab graphed Markov-Gumbel DSpark drafting, `W=3→J=2` draft compaction, `KV_SPLIT=0` replicated compressed MLA KV, Engram WKV sharding & NVMe APST keepalive, deferred ALL4 mHC, and compact target nucleus sampling.
 

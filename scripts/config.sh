@@ -212,6 +212,16 @@ VISION_MAX_ROWS="${VISION_MAX_ROWS:-40000}"
 VISION_CONTAINER="${VISION_CONTAINER:-dsv41-vision}"
 VISION_WAIT="${VISION_WAIT:-300}"
 SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
+# spark-attic (https://github.com/bertholomus/spark-attic): lend unused GB10 display carveout to KV pool.
+#   auto : enable per rank where atticd is ready with free carveout memory (default)
+#   1    : require spark-attic on both ranks (fail fast if atticd is unavailable)
+#   0    : disable display carveout
+SPARK_ATTIC="${SPARK_ATTIC:-auto}"
+SPARK_ATTIC_SOCKET="${SPARK_ATTIC_SOCKET:-/run/spark-attic/attic.sock}"
+SPARK_ATTIC_KEY_FILE="${SPARK_ATTIC_KEY_FILE:-/etc/spark-attic/key}"
+SPARK_ATTIC_STATUS_FILE="${SPARK_ATTIC_STATUS_FILE:-/run/spark-attic/status.json}"
+SPARK_ATTIC_MIB="${SPARK_ATTIC_MIB:-auto}"
+SPARK_ATTIC_MAX_MIB="${SPARK_ATTIC_MAX_MIB:-2044}"
 FLOOR_GIB="${FLOOR_GIB:-3.5}"
 FLOOR_HARD_GIB="${FLOOR_HARD_GIB:-2.0}"
 SERVE_DIP_GIB="${SERVE_DIP_GIB:-2.0}"
