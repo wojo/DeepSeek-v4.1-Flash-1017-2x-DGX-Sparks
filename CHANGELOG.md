@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-16 (v1.4)
+
+- **Concurrent streaming smoothness (`zig/patches-upstream/0077`–`0078`, `tools/smoothness.py`):**
+  - `0077`: Adaptive prefill chunking (`PREFILL_PIECES=1`, `PREFILL_DECODE_ROWS=512` → `TF_DSV41_PREFILL_DECODE_ROWS=512`) keeps full 2048-row prefill chunks when idle and caps prefill pieces to 512 rows while decoders are active; adds admission fairness yielding a decode round between back-to-back prompt admissions, and vision-safe per-slot `begin`/`piece`/`finish` handling.
+  - `0078`: Enables `TCP_NODELAY` on HTTP server sockets, cancels engine work immediately on client disconnect during prefill/hidden generation, and adds a bounded per-stream adaptive SSE pacer (`SSE_PACE=1` → `TF_SSE_PACE=1`, EMA-paced with `<=35 ms` max hold, immediate flush on first token / tool-call start / completion, fast drain on copy/spec bursts).
+  - Verified live on 2× DGX Spark via `tools/smoothness.py`: interrupted `C=2` max freeze `13.88 s → 641 ms` (`21.7×` lower), interrupted `C=3` max freeze `6.38 s → 487 ms` (`13.1×` lower, `0` stalls `>500 ms`), steady `C=2` P50 `58.7 → 18.0 ms` (`-69%`) / P99 `121.2 → 50.3 ms` (`-59%`), steady `C=4` P50 `63.1 → 24.2 ms` (`-62%`), tool-call streaming P99 `105.3 → 43.7 ms` (`0` gaps `>100 ms`).
+- **Optional `spark-attic` GB10 display-carveout support (`SPARK_ATTIC=auto|1|0`):**
+  - Auto-detects [`bertholomus/spark-attic`](https://github.com/bertholomus/spark-attic) (`atticd`) per rank in `start.sh` and wires TensorFold's native `TF_CUDA_CARVEOUT` daemon source to offload KV pool family tensors into unused GB10 display memory (~2 GiB/Spark on headless nodes; measured `+2.20 GiB` free RAM on a `2,044 MiB` node).
+  - Completely transparent when `spark-attic` is not installed (or when a display is active): silently falls back per rank to ordinary device memory with zero extra mounts or env vars.
+
 ## 2026-12-15 (v1214)
 
 - Add `DERISKED=0|1` flag (default `0`) in `scripts/config.sh`, `scripts/prepare.sh`, `scripts/local.sh.example`, and `README.md`: setting `DERISKED=1` selects [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) (`MODEL_DIR=~/models/hf/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`, `SERVED_NAME=DeepSeek-V4.1-Flash-1214-DERISKED`), isolates per-model caches (`prepared`, `assets`, `sessions`, `cache`), guards against accidentally reusing the stock `MODEL_DIR`, and reuses the packed 1214 Engram shards.
