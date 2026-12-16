@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: MiaAI Lab <83042094+MiaAI-Lab@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:15:19 +0200
+Subject: [PATCH] dsv41: 0077 adaptive prefill chunking, admission fairness,
+ and vision-safe pieces
+
+---
+ zig/src/families/deepseek_v41/kv/sched.zig   |  7 +-
+ zig/src/families/deepseek_v41/target.zig     | 72 +++++++++++++++++---
+ zig/src/platform/environment_dsv41_rules.zig |  1 +
+ 3 files changed, 69 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/kv/sched.zig b/zig/src/families/deepseek_v41/kv/sched.zig
+index bfb6f562..a184ce1e 100644
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -169,6 +169,7 @@ pub const Floor = struct {
+ 
+ pub const Settings = struct {
+     rows: u64 = 2048, // TF_DSV41_PREFILL_ROWS: rows of prompt a round (the forward's segment)
++    decode_rows: u64 = 512, // TF_DSV41_PREFILL_DECODE_ROWS: cap rows/round while decoders are active (0: uncapped)
+     short: u64 = 512, // TF_DSV41_BATCH_SHORT: prompts with at most this many tokens left go every round
+     share: f64 = 0.5, // TF_DSV41_PREFILL_SHARE
+     long_prompt: u64 = 32768, // TF_DSV41_LONG_PROMPT / TF_DSV41_PREFILL_CONCURRENT (0: no limit)
+@@ -182,6 +183,7 @@ pub const Settings = struct {
+     pub fn fromEnv() !Settings {
+         var s: Settings = .{};
+         if (try envInt("TF_DSV41_PREFILL_ROWS")) |v| s.rows = v;
++        if (try envInt("TF_DSV41_PREFILL_DECODE_ROWS")) |v| s.decode_rows = v;
+         if (try envInt("TF_DSV41_BATCH_SHORT")) |v| s.short = v;
+         if (try envFloat("TF_DSV41_PREFILL_SHARE")) |v| s.share = v;
+         if (try envInt("TF_DSV41_LONG_PROMPT")) |v| s.long_prompt = v;
+@@ -464,6 +466,7 @@ pub const Planner = struct {
+         defer waiting.deinit(p.gpa);
+         for (p.seqs.items) |*x| if (!x.decoding and x.done < x.n - 1) try waiting.append(p.gpa, x);
+         var budget: u64 = if (waiting.items.len > 0) try p.roundRows(waiting.items, mem) else p.s.rows;
++        if (decoding and p.s.decode_rows > 0) budget = @min(budget, p.s.decode_rows);
+         std.mem.sort(*Seq, waiting.items, {}, struct {
+             fn less(_: void, a: *Seq, b: *Seq) bool {
+                 const la = a.n - 1 - a.done;
+@@ -473,7 +476,9 @@ pub const Planner = struct {
+         }.less);
+         for (waiting.items) |x| {
+             const left = x.n - 1 - x.done;
+-            if (budget == 0 or (left > p.s.short and !allow)) continue;
++            if (budget == 0) break;
++            if (decoding and p.fair.rounds == 0) continue;
++            if (left > p.s.short and !allow) continue;
+             const target = if (x.save_at) |s| (if (x.done < s) s else x.n - 1) else x.n - 1;
+             const end = pieceEnd(x.done, target, budget, grid);
+             const save = x.save_at != null and end == x.save_at.?;
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index d1c764a4..4b0b6da9 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -71,6 +71,14 @@ pub const GpuTarget = struct {
+     replay_runs: u64 = 0,
+     /// Per-slot images staged by `setImages` for the next prompt (borrowed until prefill finishes; 0074).
+     slot_images: [16][]const lanes.stream.Image = @splat(&.{}),
++    /// Per-slot active vision buffers across `begin`/`piece`/`finish` (TF_DSV41_PREFILL_PIECES=1; 0077).
++    slot_vision: [16]?SlotVision = @splat(null),
++
++    const SlotVision = struct {
++        vid_ids: []u32,
++        vrows: @import("vision_cuda.zig").Rows,
++        text_end: usize,
++    };
+ 
+     /// A request's admission (kv/sched.zig Admission + the round's spills, with its first admission).
+     pub const Planned = struct { need: u32, hit: ?@import("kv").sessions.store.Hit, spills: []const u32 = &.{}, miss: @import("kv").sessions.store.Miss = .{} };
+@@ -93,6 +101,16 @@ pub const GpuTarget = struct {
+         return t.slot_images[slot];
+     }
+ 
++    fn clearSlotVision(t: *GpuTarget, slot: u32) void {
++        if (slot >= t.slot_vision.len) return;
++        if (t.slot_vision[slot]) |*sv| {
++            if (t.f.vision == @as(?*anyopaque, @ptrCast(&sv.vrows))) t.f.vision = null;
++            sv.vrows.deinit();
++            t.f.gpa.free(sv.vid_ids);
++            t.slot_vision[slot] = null;
++        }
++    }
++
+     fn buildVidIds(a: std.mem.Allocator, ids: []const u32, images: []const lanes.stream.Image) ![]u32 {
+         const out = try a.dupe(u32, ids);
+         errdefer a.free(out);
+@@ -290,9 +308,31 @@ pub const GpuTarget = struct {
+         t.tree.clear();
+         const max_new: ?u64 = if (slot < t.max_new.len) t.max_new[slot] else null;
+         if (slot < t.max_new.len) t.max_new[slot] = null;
+-        errdefer if (t.sessions != null) t.abandon(slot);
++        t.clearSlotVision(slot);
++        errdefer {
++            t.clearSlotVision(slot);
++            if (t.sessions != null) t.abandon(slot);
++        }
++        const imgs = t.takeImages(slot);
++        var text_end: usize = ids.len;
++        if (imgs.len > 0) {
++            const vid_ids = try buildVidIds(t.f.gpa, ids, imgs);
++            errdefer t.f.gpa.free(vid_ids);
++            var vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
++            errdefer vrows.deinit();
++            for (imgs) |im| text_end = @min(text_end, @as(usize, im.at));
++            t.slot_vision[slot] = .{ .vid_ids = vid_ids, .vrows = vrows, .text_end = text_end };
++        }
+         pf.state(t.f).taps_rows = 0;
+         const ss = t.sessions orelse return .{};
++        if (imgs.len > 0) {
++            if (text_end < ced.session_min) return .{};
++            const probe = ids[0..text_end];
++            const extra: u64 = @intCast(ids.len - text_end);
++            const before = ss.stats.damaged;
++            const r = try @import("request_admission.zig").resumeRequest(ss, probe, (max_new orelse 0) + extra);
++            return .{ .at = @min(r.at, text_end), .damaged = ss.stats.damaged != before, .miss = r.miss };
++        }
+         if (planned) |a| {
+             const r = try ss.resumePlanned(ids, a.need, a.hit, a.spills, a.miss);
+             if (r.damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
+@@ -306,17 +346,25 @@ pub const GpuTarget = struct {
+     fn piece(p: *anyopaque, slot: u32, ids: []const u32, start: u64, end: u64, save: bool) anyerror!void {
+         const t = self_(p);
+         try t.onSlot(slot);
+-        if (start == end and save) {
++        const sv_opt = if (slot < t.slot_vision.len) &t.slot_vision[slot] else null;
++        const eff_ids: []const u32 = if (sv_opt) |o| if (o.*) |sv| sv.vid_ids else ids else ids;
++        const allow_save = save and (if (sv_opt) |o| if (o.*) |sv| end <= sv.text_end else true else true);
++        if (sv_opt) |o| if (o.*) |*sv| {
++            t.f.vision = &sv.vrows;
++        };
++        defer t.f.vision = null;
++        if (start == end and allow_save) {
+             // a leaving prompt's finished rows kept as they stand (the lane host: its client left mid-prompt)
+-            if (t.f.slot.pos != start or start < ced.session_min or end + 1 > ids.len) return error.NotAChain;
++            if (t.f.slot.pos != start or start < ced.session_min or end + 1 > eff_ids.len) return error.NotAChain;
+             if (t.sessions) |ss| _ = try ss.savePrompt();
+             return;
+         }
+-        if (t.f.slot.pos != start or start >= end or end + 1 > ids.len) return error.NotAChain;
++        if (start == end) return;
++        if (t.f.slot.pos != start or start >= end or end + 1 > eff_ids.len) return error.NotAChain;
+         // the next round's piece of this prompt read ahead behind this one, up to the prompt's last token
+-        const last = ids.len - 1;
+-        if (end < last) try t.f.prefillAhead(ids[end..@min(last, end + (end - start))]);
+-        t.f.prefill(ids[start..end]) catch |err| {
++        const last = eff_ids.len - 1;
++        if (end < last) try t.f.prefillAhead(eff_ids[end..@min(last, end + (end - start))]);
++        t.f.prefill(eff_ids[start..end]) catch |err| {
+             if (err == error.PoolExhausted) t.abandon(slot);
+             return err;
+         };
+@@ -330,7 +378,7 @@ pub const GpuTarget = struct {
+                 try e.target.handTaps(e.slot);
+             }
+         };
+-        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, save and end >= ced.session_min) catch |err| {
++        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, allow_save and end >= ced.session_min) catch |err| {
+             if (err == error.PoolExhausted) t.abandon(slot);
+             return err;
+         };
+@@ -338,9 +386,11 @@ pub const GpuTarget = struct {
+ 
+     fn finish(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!u32 {
+         const t = self_(p);
++        defer t.clearSlotVision(slot);
++        const eff_ids: []const u32 = if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |sv| sv.vid_ids else ids else ids;
+         const bits = t.takeFirst(slot);
+         try t.onSlot(slot);
+-        if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
++        if (eff_ids.len == 0 or t.f.slot.pos != eff_ids.len - 1) return error.NotAChain;
+         if (pf.state(t.f).mode == .replay and !t.takeReplayed(slot)) {
+             // the decoder replay over the prompt's tail, its taps the drafter's context
+             pf.state(t.f).taps_rows = 0;
+@@ -349,7 +399,7 @@ pub const GpuTarget = struct {
+         }
+         var one: [1]u32 = undefined;
+         var out = [_][]u32{&one};
+-        try window(p, &.{.{ .slot = slot, .start = ids.len - 1, .tokens = ids[ids.len - 1 ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
++        try window(p, &.{.{ .slot = slot, .start = eff_ids.len - 1, .tokens = eff_ids[eff_ids.len - 1 ..], .parents = null, .draws = &.{draw}, .sampling = sampling, .masks = bits, .logprobs = if (t.prompt_row != null) t.prompt_k else null, .logrows = if (t.prompt_row) |v| @as([*]LogRow, @ptrCast(v))[0..1] else &.{} }}, &out);
+         return one[0];
+     }
+ 
+@@ -591,6 +641,7 @@ pub const GpuTarget = struct {
+     }
+ 
+     fn empty(t: *GpuTarget, slot: u32) !void {
++        t.clearSlotVision(slot);
+         t.tree.clear();
+         if (t.rows) |b| return b.release(slot);
+         if (slot != 0) return error.Slots;
+@@ -625,6 +676,7 @@ pub const GpuTarget = struct {
+         };
+     }
+     fn releaseNow(t: *GpuTarget, slot: u32) !void {
++        t.clearSlotVision(slot);
+         if (t.rows) |b| {
+             if (t.sessions) |ss| if (!(t.own_prefill and t.prompt_tail == .verify)) {
+                 b.saveTurn(slot, ss) catch {
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 32b520e2..64e91438 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -110,6 +110,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_POOL_TOKENS", .scope = .dsv41, .kind = .u64, .forms = "a whole unsigned 64-bit token count" },
+     .{ .name = "TF_DSV41_KV_SPLIT_UNION_MIB", .scope = .dsv41, .kind = .u64, .max = std.math.maxInt(i64) >> 20, .forms = "a whole MiB count from 0 to 8796093022207" },
+     .{ .name = "TF_DSV41_PREFILL_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count" },
++    .{ .name = "TF_DSV41_PREFILL_DECODE_ROWS", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit row count (cap prefill rows per round while decoders are active; 0 disables)" },
+     .{ .name = "TF_DSV41_INDEX_BUDGET_MIB", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .max = 4096, .forms = "a whole MiB count from 1 to 4096" },
+     .{ .name = "TF_DSV41_BATCH_SHORT", .scope = .dsv41, .kind = .u64, .trim = " ", .forms = "a whole unsigned 64-bit token count" },
+     .{ .name = "TF_DSV41_LONG_PROMPT", .scope = .dsv41, .kind = .u64, .trim = " ", .min = 1, .forms = "a whole token count of at least 1" },
+-- 
+2.43.0
+
